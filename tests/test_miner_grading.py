@@ -454,6 +454,35 @@ class GradingTests(unittest.TestCase):
         self.assertEqual(result["selected_hotkey"], "b")
         self.assertIsNone(grading.rank_candidates(job(), [b], NOW)["selected_hotkey"])
 
+    def test_a_qualified_worker_renews_before_its_reports_expire(self):
+        expiring = worker("expiring")
+        for r in expiring["reports"]:
+            r["expires_at"] = (NOW + grading.RENEW - timedelta(hours=1)).isoformat()
+        lasting = worker("lasting")  # reports last 7 days, past the renewal lead
+        result = grading.rank_candidates(job(purpose="qualification"), [expiring, lasting], NOW)
+        self.assertEqual(result["selected_hotkey"], "expiring")
+        self.assertEqual(
+            result["exclusions"], [{"hotkey": "lasting", "reason": "already_qualified"}]
+        )
+        # Still qualified for customer work until the reports actually expire.
+        self.assertEqual(
+            grading.rank_candidates(job(), [expiring], NOW)["selected_hotkey"], "expiring"
+        )
+
+    def test_a_qualification_run_goes_first_to_the_worker_it_was_queued_for(self):
+        expiring = worker("expiring")
+        for r in expiring["reports"]:
+            r["expires_at"] = (NOW + timedelta(days=1)).isoformat()
+        fresh = worker("fresh", reports=[report("fresh")])
+        queued = job(purpose="qualification", qualification_hotkey="expiring")
+        self.assertEqual(
+            grading.rank_candidates(queued, [expiring, fresh], NOW)["selected_hotkey"], "expiring"
+        )
+        unqueued = job(purpose="qualification")
+        self.assertEqual(
+            grading.rank_candidates(unqueued, [expiring, fresh], NOW)["selected_hotkey"], "fresh"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
