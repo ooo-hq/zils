@@ -22,6 +22,8 @@ CONTEXT_KEYS = frozenset(
     )
 )
 WINDOW = timedelta(days=30)
+# A qualified worker may take qualification runs this long before it would stop being qualified.
+RENEW = timedelta(days=5)
 MAX_TRAINING_SECONDS = 6 * 3600  # default per-job training limit; routing policy may override
 FAILURES = {"invalid_artifact", "worker_failure", "abandoned"}
 NEUTRAL = {
@@ -388,7 +390,13 @@ def rank_candidates(job, workers, now, *, max_seconds=MAX_TRAINING_SECONDS):
         ]
         if not reason:
             reason = next((message for passed, message in checks if not passed), None)
-        if not reason and qualification and quality["status"] == "qualified":
+        if (
+            not reason
+            and qualification
+            and quality["status"] == "qualified"
+            and qualification_grade(worker.get("reports", []), context, now + RENEW)["status"]
+            == "qualified"
+        ):
             reason = "already_qualified"
         if not reason and any(
             a.get("job_id") == job.get("id") and a.get("outcome") == "does_not_fit"
@@ -423,7 +431,12 @@ def rank_candidates(job, workers, now, *, max_seconds=MAX_TRAINING_SECONDS):
             )
     if job.get("purpose") == "qualification":
         candidates.sort(
-            key=lambda c: (c["status"] == "qualified", c["last_qualification_at"], c["hotkey"])
+            key=lambda c: (
+                c["hotkey"] != job.get("qualification_hotkey"),  # the worker the run was queued for
+                c["status"] == "qualified",
+                c["last_qualification_at"],
+                c["hotkey"],
+            )
         )
     elif job.get("tier") == "open":
         # Open jobs pay miners, so they rotate: operator workers are fallback, miners whose
