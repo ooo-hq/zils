@@ -477,7 +477,11 @@ Tensors may be stored as bf16 or f32; each is rounded to bf16 for the hash, the
 change check, the copy checks and the soup.
 Any other failure (owner file, licence, a hash mismatch, unreadable files, the
 repo) fails only that hotkey's commitment of that repo revision; a download that
-times out is retried next round. The first valid commitment of a hash wins.
+times out is retried next round. The first valid commitment of a hash wins. The
+validator holds a hash for the first hotkey seen committing it for 14 rounds after
+that commitment leaves the chain (an evicted hotkey), so no other hotkey can claim it
+meanwhile; the same hotkey committing it again keeps its first block's place in line.
+A hold ends early when the holder's claim fails or is explained by earlier bodies.
 
 Fine-tunes are welcome, including fine-tunes of house models, the current soup
 or the release (the pool's served model, whose body is the chassis body); they

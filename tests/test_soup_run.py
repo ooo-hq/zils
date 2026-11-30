@@ -1025,6 +1025,67 @@ class SoupRunTest(unittest.TestCase):
         again = self.r.run(round_id="d3-mini-2026-11-04", config=self.r.config(max_new_per_round=2))
         self.assertEqual(again["new"], [self.r.sha["weak"]])
 
+    def test_an_evicted_hotkey_keeps_its_hash_and_place_in_line(self):
+        config = self.r.config(max_new_per_round=1)
+        first = self.r.run(config=config)  # t1 admitted; t2 (block 101) and weak (103) wait
+        self.assertIn("cap", first["refused"]["4"])
+        # uid 4 is evicted; scout copies weak's public weights under its own owner file.
+        evicted = self.r.snapshot()
+        evicted["members"].pop("4")
+        evicted["commitments"].pop("4")
+        evicted["commitments"]["5"] = {
+            "block": 150,
+            "data": bodies.format_commitment(self.r.sha["weak"], REVISION, "miner/weak"),
+        }
+        second = self.r.run(round_id="d3-mini-2026-11-04", config=config, snapshot=evicted)
+        self.assertIn("committed first by another hotkey", second["refused"]["5"])
+        self.assertEqual(second["new"], [self.r.sha["t2"]])
+        # uid 4 registers again and recommits at block 300, behind a new claim at block 200.
+        back = self.r.snapshot()
+        back["commitments"]["4"]["block"] = 300
+        back["commitments"]["6"] = {
+            "block": 200,
+            "data": bodies.format_commitment(self.r.sha["scout"], REVISION, "miner/scout"),
+        }
+        third = self.r.run(round_id="d3-mini-2026-11-05", config=config, snapshot=back)
+        self.assertEqual(third["new"], [self.r.sha["weak"]])  # its first block, 103, still counts
+        self.assertIn("cap", third["refused"]["6"])
+        state = json.loads((self.r.state / "pool.json").read_text())
+        self.assertEqual(state["bodies"][self.r.sha["weak"]]["hotkey"], HOTKEYS[4])
+        self.assertEqual(state["bodies"][self.r.sha["weak"]]["block"], 103)
+
+    def test_a_hash_hold_lapses_after_its_hotkey_is_gone_for_long(self):
+        config = self.r.config(max_new_per_round=1)
+        self.r.run(config=config)  # weak waits, held by uid 4
+        gone = self.r.snapshot()
+        gone["members"].pop("4")
+        gone["commitments"] = {}
+        for n in range(soup_round.CLAIM_HOLD_ROUNDS):
+            self.r.run(round_id=f"d3-mini-2026-12-{n + 1:02d}", config=config, snapshot=gone)
+        copy = self.r.snapshot()
+        copy["members"].pop("4")
+        copy["commitments"] = {
+            "5": {
+                "block": 150,
+                "data": bodies.format_commitment(self.r.sha["weak"], REVISION, "miner/weak"),
+            }
+        }
+        record = self.r.run(round_id="d3-mini-2026-12-31", config=config, snapshot=copy)
+        self.assertEqual(record["new"], [self.r.sha["weak"]])
+        state = json.loads((self.r.state / "pool.json").read_text())
+        self.assertEqual(state["bodies"][self.r.sha["weak"]]["hotkey"], HOTKEYS[5])
+
+    def test_a_waiting_claim_keeps_its_hold_in_rounds_that_download_nothing(self):
+        config = self.r.config(max_new_per_round=1)
+        self.r.run(config=config)  # weak waits, held by uid 4
+        waiting = self.r.snapshot()
+        waiting["commitments"] = {"4": waiting["commitments"]["4"]}
+        busy = self.r.config(max_new_per_round=1, max_download_bytes_per_round=0)
+        for n in range(soup_round.CLAIM_HOLD_ROUNDS + 1):  # still committed, never downloaded
+            self.r.run(round_id=f"d3-mini-2026-12-{n + 1:02d}", config=busy, snapshot=waiting)
+        state = json.loads((self.r.state / "pool.json").read_text())
+        self.assertEqual(state["holds"][self.r.sha["weak"]]["hotkey"], HOTKEYS[4])
+
     def junk(self, *uids):
         """Snapshot where each of `uids` commits a made-up hash from trainer 1's repo, early."""
         snapshot = self.r.snapshot()
