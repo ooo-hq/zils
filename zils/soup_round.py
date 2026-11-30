@@ -315,6 +315,10 @@ FAILED_CLAIM_BACKOFF_ROUNDS = (
     3  # rounds a hotkey sits out after a claim fails validation or download
 )
 TRANSPORT_STRIKES = 3  # rounds a claim's download may fail before the claim is retired
+# Rounds a body hash stays held by the first hotkey seen committing it after that hotkey's
+# commitment leaves the chain (its hotkey was evicted): no other hotkey can claim the hash meanwhile,
+# and a re-commit by the holder keeps its first commitment block's place in line.
+CLAIM_HOLD_ROUNDS = 14
 GRADE_CHUNK = 200  # items graded per cache write, so a timed-out round keeps its progress
 GRADE_STRIKES = 3  # rounds a body may fail grading (with a healthy chassis) before it is banned
 _GPU_FAULTS = ("cuda", "out of memory", "cublas", "cudnn", "nccl", "device-side", "accelerator")
@@ -583,11 +587,23 @@ def _intake(
     progress.setdefault("transient", {})
     progress.setdefault("explained", {})
     progress.setdefault("backoff", {})
+    holds = progress.setdefault("holds", {})
     prior_transient = state.setdefault("transient", {})
     prior_explained = state.setdefault("explained", {})
     new, rejected, failed = progress["new"], progress["rejected"], progress["failed"]
     refused.update(progress["refused"])
     progress["refused"] = refused
+    for claim in sorted(claims, key=lambda c: (c["block"], c["hotkey"], c["uid"])):
+        hold = _hold(claim["sha256"], holds, state, index)
+        if hold is not None and hold["hotkey"] != claim["hotkey"]:
+            continue  # refused or taken over in _intake_claims
+        if hold is not None:  # the holder, back after an eviction, keeps its place in line
+            claim["block"] = min(claim["block"], hold["block"])
+        holds[claim["sha256"]] = {
+            "hotkey": claim["hotkey"], "block": claim["block"], "key": claim_key(claim),
+            "seen": index,
+        }  # fmt: skip
+    save(progress)  # kept even when this round downloads no claim
     ordered = sorted(claims, key=lambda c: (c["block"], c["hotkey"], c["uid"]))
     ahead = _Prefetch(
         ordered, download, folder, limits.get("max_body_bytes", 0),
@@ -609,6 +625,15 @@ def _intake(
     return new, rejected, refused, failed
 
 
+def _hold(sha, holds, state, index):
+    """The hold on body hash `sha`: this round's, else the pool's while its holder last committed it
+    within CLAIM_HOLD_ROUNDS rounds; None when no hotkey holds it."""
+    hold = holds.get(sha) or state.get("holds", {}).get(sha)
+    if hold is not None and index - hold["seen"] <= CLAIM_HOLD_ROUNDS:
+        return hold
+    return None
+
+
 def _settled_skip(claim, known, new, prior_rejected, rejected, prior_failed, failed, progress,
                   prior_backoff, index, backoff_rounds, prior_explained, state):  # fmt: skip
     """Why intake would skip `claim` for a reason no later claim in this round can change, or None.
@@ -618,6 +643,9 @@ def _settled_skip(claim, known, new, prior_rejected, rejected, prior_failed, fai
         return "done or known"
     if sha in prior_rejected or sha in rejected or key in prior_failed or key in failed:
         return "rejected or failed"
+    hold = _hold(sha, progress["holds"], state, index)
+    if hold is not None and hold["hotkey"] != claim["hotkey"]:
+        return "held by another hotkey"
     last = progress["backoff"].get(claim["hotkey"], prior_backoff.get(claim["hotkey"]))
     if last is not None and 0 < index - last <= backoff_rounds:
         return "backing off"
@@ -711,6 +739,18 @@ def _intake_claims(
         if key in prior_failed or key in failed:
             refused[uid] = "commitment failed in an earlier round"
             continue
+        hold = _hold(sha, progress["holds"], state, index)
+        if hold is not None and hold["hotkey"] != claim["hotkey"]:
+            settled = (prior_failed, failed, prior_explained, progress["explained"],
+                       state.get("twins", {}))  # fmt: skip
+            if not any(hold["key"] in done for done in settled):
+                refused[uid] = "body committed first by another hotkey"
+                continue
+            # The holder's own claim failed or was explained away (never the weights' fault): the
+            # next committer takes the hash and is judged on its own.
+            progress["holds"][sha] = {
+                "hotkey": claim["hotkey"], "block": claim["block"], "key": key, "seen": index,
+            }  # fmt: skip
         last = progress["backoff"].get(claim["hotkey"], prior_backoff.get(claim["hotkey"]))
         if last is not None and 0 < index - last <= backoff_rounds:
             refused[uid] = (
@@ -1227,6 +1267,7 @@ def run(
         intake["transient"] = done.get("transient", {})
         intake["explained"] = done.get("explained", {})
         intake["backoff"] = done.get("backoff", {})
+        intake["holds"] = done.get("holds", {})
         _write_json(round_dir / "intake.json", intake)
     known.update(intake["new"])
     state["rejected"].update(intake["rejected"])
@@ -1235,6 +1276,15 @@ def run(
         state.setdefault("transient", {}).setdefault(key, {})[round_id] = reason
     state.setdefault("explained", {}).update(intake.get("explained", {}))
     state.setdefault("backoff", {}).update(intake.get("backoff", {}))
+    holds = state.setdefault("holds", {})
+    holds.update(intake.get("holds", {}))
+    for sha in list(holds):  # an admitted or banned hash, or one whose hold lapsed, needs none
+        if (
+            sha in known
+            or sha in state["rejected"]
+            or _hold(sha, {}, state, state.get("rounds", 0) + 1) is None
+        ):
+            del holds[sha]
     _write_json(state_dir / "pool.json", state)
     rejected = dict(intake["rejected"])
 
