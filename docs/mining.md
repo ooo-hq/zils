@@ -384,7 +384,10 @@ part of a submission. A body is eligible when:
 - **Ownership:** the repo holds `zils-owner.json` containing exactly
   `{"hotkey": "<your ss58 hotkey>"}`, the hotkey that commits it. Scouts who find a
   good open model re-upload it to their own repo with their own ownership file.
-  The first valid commitment of a body hash wins.
+  The first valid commitment of a body hash wins. A validator holds the hash for the first hotkey it sees committing it: if that
+  hotkey is evicted while its claim waits, no other hotkey can claim the hash for
+  14 rounds, and re-registering the same hotkey and committing the same hash again
+  keeps its first commitment's place in line.
 
 ### Commit a body
 
