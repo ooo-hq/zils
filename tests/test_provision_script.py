@@ -56,6 +56,16 @@ class ProvisionScriptTest(unittest.TestCase):
         for item in forbidden:
             self.assertNotIn(item, text, item)
 
+    def test_installs_python_headers_for_triton(self):
+        # Triton compiles a CUDA helper against the d3 interpreter's headers during the first
+        # training step; the NVIDIA AI/ML image ships python3.12 without them (2 Dec 2026).
+        self.assertRegex(SCRIPT.read_text(), r"apt-get install [^\n]*python3\.12-dev")
+
+    def test_service_users_can_read_the_root_owned_checkout(self):
+        # The miner reports its release with git as zilsminer; without this, git refuses the
+        # root-owned checkout ("dubious ownership") and every customer-job claim gets a 426.
+        self.assertIn("git config --system --add safe.directory $ROOT", SCRIPT.read_text())
+
     def test_dry_run_accepts_truthy_words(self):
         env = {**os.environ, "ZILS_NODE_DRY_RUN": "yes"}
         result = subprocess.run(
