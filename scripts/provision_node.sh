@@ -55,13 +55,18 @@ main() {
   phase source
   if ! skip source; then
     if [ "$DRY" = 0 ]; then
-      apt-get update -q && apt-get install -y -q git curl >/dev/null
+      # python3.12-dev: Triton compiles a CUDA helper against the d3 interpreter's headers.
+      apt-get update -q && apt-get install -y -q git curl python3.12-dev >/dev/null
       export UV_NO_MODIFY_PATH=1 UV_PYTHON_INSTALL_DIR=/opt/uv-python
       command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
       export PATH="${HOME:-/root}/.local/bin:$PATH"
       if [ ! -d $ROOT/.git ]; then git clone -q https://github.com/ooo-hq/zils.git $ROOT; fi
       git -C $ROOT fetch -q --tags origin && checkout_ref $ROOT "$ZILS_SUBNET_REF"
       chown -R root:zils-compute $ROOT && chmod -R g+rX $ROOT
+      # Service users read the root-owned checkout's commit to report their release; without
+      # this git refuses it ("dubious ownership") and customer-job claims are refused.
+      git config --system --get-all safe.directory 2>/dev/null | grep -qx "$ROOT" \
+        || git config --system --add safe.directory $ROOT
     fi
     done_marker source
     # Later phases must come from the checked-out commit, not the copy of this script that started.
