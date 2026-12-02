@@ -238,6 +238,57 @@ def run_week(week_id, private, known, weekly, cases, cache, *, scope, score, bar
     return None
 
 
+REPORT_RESAMPLES = 1000  # redraws behind each weekly report comparison's SD
+REPORT_SEED = 20261116
+
+
+def week_report(record, weekly, private, cases, cache, *, scope, score, paired):
+    """The week's private sealed-set report (ZIL-202), from cached answers only: the week's soup
+    against last week's soup, stock and the best fully graded single body, each ``paired(rows_a,
+    rows_b)`` item by item with the family that moves the difference most; and the round's
+    nightly score next to the sealed score when the week kept the round's soup. None when the
+    week has no soup. Raises ``Missing`` if the week's soup or stock is not fully graded."""
+    if not record["members"]:
+        return None
+    ids, evaluate = [c["id"] for c in cases], cached_scores(cases, cache, scope=scope, score=score)
+
+    def rows(members):
+        got = cache.get(soup_key(members, scope), ids)
+        if len(got) < len(ids):
+            raise Missing(soup_key(members, scope), members)
+        return [got[i] for i in ids]
+
+    def graded(members):
+        try:
+            return evaluate(members)
+        except Missing:
+            return None
+
+    this = tuple(sorted(m["body_sha256"] for m in record["members"]))
+    last = tuple(sorted(m["body_sha256"] for m in weekly["members"])) if weekly else None
+    bodies = [((b,), graded((b,))) for b in sorted({*private.get("solo", {}), *this})]
+    body = max((pair for pair in bodies if pair[1] is not None), key=lambda p: p[1], default=None)
+    comparisons = []
+    for against, members in (("last week", last), ("stock", (RELEASE,)), ("best single body", body and body[0])):  # fmt: skip
+        if not members or tuple(members) == this:
+            continue
+        result = paired(rows(members), rows(this))
+        without = result.pop("without")
+        family = max(without, key=lambda f: abs(result["difference"] - without[f]), default=None)
+        comparisons.append({
+            "against": against, "members": list(members), **result,
+            "family": family and {"name": family, "difference_without": without[family]},
+        })  # fmt: skip
+    sealed = evaluate(this)
+    nightly = None
+    if private.get("soup_sha256") and private.get("soup_sha256") == record.get("soup_sha256"):
+        nightly = {"nightly": private["soup_score"], "sealed": sealed, "gap": sealed - private["soup_score"]}  # fmt: skip
+    return {
+        "week_id": record["week_id"], "round_id": record["round_id"], "items": len(cases),
+        "score": sealed, "comparisons": comparisons, "nightly": nightly,
+    }  # fmt: skip
+
+
 class Reread:
     """The prediction cache under ``root``, read from disk on every ``get``: the grading child
     writes it in another process, and a ``PredictionCache`` keeps what it first read."""
@@ -405,11 +456,13 @@ def run(path, stop=None):
         raise RuntimeError("the weekly judge found no GPU capacity")
 
     weekly, cache = root / "week.json", Reread(root / "cache")
+    private = json.loads((state_dir / "rounds" / request["round_id"] / "private.json").read_text())
+    previous = json.loads(weekly.read_text()) if weekly.exists() else None
     record = run_week(
         week_id,
-        json.loads((state_dir / "rounds" / request["round_id"] / "private.json").read_text()),
+        private,
         json.loads((state_dir / "pool.json").read_text())["bodies"],
-        json.loads(weekly.read_text()) if weekly.exists() else None,
+        previous,
         cases,
         cache,
         scope=scope["scope"],
@@ -431,6 +484,17 @@ def run(path, stop=None):
     record = {**record, "pool_id": config["pool_id"], **scope}
     _write(done, record)
     _write(weekly, record)
+    if scoring == "calibrated_brier":
+        try:  # a record only (ZIL-202): it never holds up the week
+            report = week_report(
+                record, previous, private, cases, cache, scope=scope["scope"],
+                score=lambda cases, rows: soup_grade.score(cases, rows, scoring=scoring, secret=secret),
+                paired=lambda a, b: soup_grade.paired(cases, a, b, secret=secret, resamples=REPORT_RESAMPLES, seed=REPORT_SEED),
+            )  # fmt: skip
+            if report:
+                _write(root / week_id / "report.json", report, 0o600)
+        except Exception as error:  # noqa: BLE001
+            print(f"soup week {week_id}: no report ({error!r})", flush=True)
     seated = sum(1 for m in record["members"] if m["seat_weight"] > 0)
     print(
         f"soup week {week_id}: {'passed' if record['passed'] else 'kept the current soup'}, "
