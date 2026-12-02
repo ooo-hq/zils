@@ -339,6 +339,85 @@ class RunWeekTest(unittest.TestCase):
             self.run_week(chunk=0)
 
 
+class WeekReportTest(unittest.TestCase):
+    """The week's private sealed-set report (ZIL-202), from cached answers only."""
+
+    SCORES = {("release",): 46.0, ("a", "b"): 63.7, ("x", "y"): 61.6, ("a",): 62.0, ("b",): 55.0, ("x",): 60.0}  # fmt: skip
+
+    def report(self, *, weekly=True, soup="8" * 64, graded=None, solo=None):
+        cases = [{"id": f"i{n}"} for n in range(3)]
+        cache = FakeCache()
+        for members in graded or self.SCORES:
+            key = soup_week.soup_key(members, "s")
+            cache.rows[key] = {c["id"]: {"id": c["id"], "members": members} for c in cases}
+        record = {"week_id": "2026-w49", "round_id": "d3-mini-2026-11-30", "soup_sha256": "8" * 64,
+                  "members": [{"body_sha256": "a"}, {"body_sha256": "b"}]}  # fmt: skip
+        last = {"week_id": "2026-w48", "members": [{"body_sha256": "x"}, {"body_sha256": "y"}]}
+        nightly = {**private(["a", "b"], solo or {"a": 62.5, "b": 55.5, "y": 58.0}),
+                   "soup_sha256": soup, "soup_score": 63.1}  # fmt: skip
+
+        def score(cases, rows):
+            return self.SCORES[rows[0]["members"]]
+
+        def paired(rows_a, rows_b):
+            a, b = score(cases, rows_a), score(cases, rows_b)
+            return {
+                "a": a,
+                "b": b,
+                "difference": b - a,
+                "sd": 0.1,
+                "without": {"f1": 0.5, "f2": b - a},
+            }
+
+        return soup_week.week_report(record, last if weekly else None, nightly, cases, cache,
+                                     scope="s", score=score, paired=paired)  # fmt: skip
+
+    def test_the_soup_is_compared_with_last_weeks_soup_stock_and_the_best_graded_body(self):
+        report = self.report()
+        self.assertEqual(report["score"], 63.7)
+        rows = [
+            (c["against"], c["members"], round(c["difference"], 6)) for c in report["comparisons"]
+        ]
+        self.assertEqual(
+            rows,
+            [
+                ("last week", ["x", "y"], 2.1),
+                ("stock", ["release"], 17.7),
+                ("best single body", ["a"], 1.7),
+            ],
+        )
+
+    def test_each_comparison_names_the_family_that_moves_it_most(self):
+        comparison = self.report()["comparisons"][0]
+        self.assertEqual(comparison["family"], {"name": "f1", "difference_without": 0.5})
+        self.assertNotIn("without", comparison)
+
+    def test_the_first_week_has_no_last_week_comparison(self):
+        self.assertEqual([c["against"] for c in self.report(weekly=False)["comparisons"]],
+                         ["stock", "best single body"])  # fmt: skip
+
+    def test_a_body_not_fully_graded_is_not_the_best_body(self):
+        graded = [m for m in self.SCORES if m != ("a",)]
+        best = self.report(graded=graded)["comparisons"][-1]
+        self.assertEqual((best["against"], best["members"]), ("best single body", ["b"]))
+
+    def test_without_any_graded_body_there_is_no_body_comparison(self):
+        graded = [("release",), ("a", "b"), ("x", "y")]
+        self.assertEqual([c["against"] for c in self.report(graded=graded)["comparisons"]],
+                         ["last week", "stock"])  # fmt: skip
+
+    def test_the_nightly_score_is_shown_only_when_the_week_kept_the_rounds_soup(self):
+        nightly = self.report()["nightly"]
+        self.assertEqual((nightly["nightly"], nightly["sealed"]), (63.1, 63.7))
+        self.assertAlmostEqual(nightly["gap"], 0.6)
+        self.assertIsNone(self.report(soup="9" * 64)["nightly"])
+
+    def test_a_week_without_a_soup_has_no_report(self):
+        report = soup_week.week_report({"members": []}, None, {}, [], FakeCache(), scope="s",
+                                       score=None, paired=None)  # fmt: skip
+        self.assertIsNone(report)
+
+
 class BaseKeyTest(unittest.TestCase):
     def test_a_kept_copy_of_an_admission_soup_has_its_own_key_and_folder(self):
         copy = "admission-" + "c" * 32

@@ -348,5 +348,54 @@ class PoolScoringSettingTest(unittest.TestCase):
                 model_pools.validate_soup(self.entry(scoring=bad))
 
 
+class PairedSoupScoreTest(unittest.TestCase):
+    """The weekly report's paired comparison (ZIL-202): each model scored as ``soup_grade.score``
+    scores it, the difference redrawn within each family and yes/no label."""
+
+    def setUp(self):
+        self.cases, self.rows = mixed_exam()
+        self.informed = copy.deepcopy(self.rows)
+        for case, row in zip(self.cases, self.informed, strict=True):
+            p = row["probabilities"]
+            top = max(sorted(p), key=p.get)
+            sure = 0.95 if top == case["label"] else 0.55
+            row["probabilities"] = {k: sure if k == top else (1 - sure) / (len(p) - 1) for k in p}
+
+    def paired(self, a, b, resamples=200):
+        return soup_grade.paired(self.cases, a, b, secret=b"week", resamples=resamples, seed=1)
+
+    def test_each_model_is_scored_exactly_as_score_scores_it(self):
+        result = self.paired(self.rows, self.informed)
+        for name, rows in (("a", self.rows), ("b", self.informed)):
+            expected = soup_grade.score(
+                self.cases, rows, scoring="calibrated_brier", secret=b"week"
+            )
+            self.assertEqual(result[name], expected)
+        self.assertEqual(result["difference"], result["b"] - result["a"])
+
+    def test_the_same_model_twice_differs_by_nothing_in_every_redraw(self):
+        result = self.paired(self.rows, self.rows)
+        self.assertEqual((result["difference"], result["sd"], result["ahead"]), (0.0, 0.0, 0.0))
+
+    def test_a_better_model_leads_in_nearly_every_redraw_and_is_reproducible(self):
+        result = self.paired(self.rows, self.informed)
+        self.assertGreater(result["difference"], 0)
+        self.assertGreater(result["ahead"], 0.95)
+        self.assertLess(result["lower_95"], result["difference"])
+        self.assertGreater(result["upper_95"], result["difference"])
+        self.assertEqual(result, self.paired(self.rows, self.informed))
+
+    def test_the_difference_without_each_family_names_the_family_behind_it(self):
+        # b differs from a only in one family; leaving that family out leaves almost no difference.
+        family = sorted({c["family"] for c in self.cases})[0]
+        mixed = [
+            better if case["family"] == family else same
+            for case, same, better in zip(self.cases, self.rows, self.informed, strict=True)
+        ]
+        result = self.paired(self.rows, mixed, resamples=1)
+        self.assertGreater(result["difference"], 0)
+        self.assertEqual(min(result["without"], key=lambda f: abs(result["without"][f])), family)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,9 @@ per key, so a crashed round resumes where it stopped. Model code loads only in
 import hashlib
 import json
 import os
+import random
 import re
+import statistics
 import time
 from pathlib import Path
 
@@ -110,6 +112,60 @@ def evaluate(cases, rows, *, scoring=DEFAULT_SCORING, secret=None):
 
 def score(cases, rows, *, scoring="argmax", secret=None):
     return evaluate(cases, rows, scoring=scoring, secret=secret)["score"]
+
+
+def paired(cases, rows_a, rows_b, *, secret, resamples, seed):
+    """b minus a under ``calibrated_brier`` scoring, each model fitted and scored as ``evaluate``
+    does. ``sd``, ``lower_95``/``upper_95`` and ``ahead`` (the share of redraws in which b leads)
+    come from redrawing the scored items within each family and yes/no label, as
+    ``base_metrics.paired_improvement`` does; ``without`` is the difference with each family left
+    out in turn (a family alone in its category and block is not left out)."""
+    held, scored = base_metrics.calibration_split(cases, secret, CALIBRATION_SHARE)
+    fit, part = [c for c in cases if c["id"] in held], [c for c in cases if c["id"] in scored]
+    groups, fixed = base_metrics._groups(part), base_metrics.baselines(cases, "brier")
+    values = [
+        base_metrics._values(
+            groups,
+            base_metrics.temper(part, rows, base_metrics.fit_temperature(fit, rows)),
+            "brier",
+        )
+        for rows in (rows_a, rows_b)
+    ]
+
+    def scores(groups, sample=None):
+        return [base_metrics._score(groups, v, fixed, sample, "brier")["score"] for v in values]
+
+    def cell(rows):
+        return rows[0]["category"], rows[0]["block"]
+
+    strata = {
+        family: [
+            [i for i, c in enumerate(rows) if label is None or c["label"] == label]
+            for label in (("false", "true") if rows[0]["question"]["type"] == "noul" else (None,))
+        ]
+        for family, rows in groups.items()
+    }
+    rng, draws = random.Random(seed), []
+    for _ in range(resamples):
+        a, b = scores(groups, {f: [i for g in parts for i in rng.choices(g, k=len(g))] for f, parts in strata.items()})  # fmt: skip
+        draws.append(b - a)
+    draws.sort()
+    a, b = scores(groups)
+    without = {}
+    for family, rows in groups.items():
+        if any(cell(other) == cell(rows) for f, other in groups.items() if f != family):
+            wa, wb = scores({f: r for f, r in groups.items() if f != family})
+            without[family] = wb - wa
+    return {
+        "a": a,
+        "b": b,
+        "difference": b - a,
+        "sd": statistics.pstdev(draws),
+        "lower_95": draws[int(0.025 * resamples)],
+        "upper_95": draws[min(resamples - 1, int(0.975 * resamples))],
+        "ahead": sum(d > 0 for d in draws) / resamples,
+        "without": without,
+    }
 
 
 def screen_score(cases, rows):
