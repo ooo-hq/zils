@@ -36,6 +36,9 @@ CAPACITY_TRIES = 120  # GPU-busy retries (one poll apart) before the judge gives
 JUDGE_WEEKDAY = 0  # the judge takes the nightly round whose day is a Monday
 MAX_STARTS = 5  # starts of one week's judge before the week is skipped (it may give way and resume)
 MAX_WEEK_DAYS = 14  # a week's seats are paid this long after its round; then they burn
+# The token the upload uses, in the validator's folder, readable by the validator user only. Nothing
+# else reads it, so body and model downloads never carry it, and installing it needs no restart.
+PUBLISH_TOKEN = "hf-publish-token"
 WEEK_FILE = "zils-week.json"  # the published week's public facts, beside its weights (ZIL-206)
 WEEKLY_REPOS = {"d3-mini": "zils-ai/z3-mini-weekly", "d3-lite": "zils-ai/z3-lite-weekly"}
 TIERS = {"d3-lite": "z3-lite", "d3-mini": "z3-mini", "d3-flash": "z3-flash", "d3": "z3"}
@@ -684,7 +687,8 @@ def publish(record, root, repo, *, bodies, api):
 
 
 def _publish(request, state_dir, root, record):
-    """``publish`` for the judge's request, when it names a repo; a failure is logged and the
+    """``publish`` for the judge's request, when it names a repo, with the token in the
+    validator's ``PUBLISH_TOKEN`` file; a failure (that file missing too) is logged and the
     validator loop starts it again later (``epoch``). Never holds up the week or its pay."""
     repo = request.get("publish")
     if not repo or not unpublished(root, record):
@@ -692,8 +696,10 @@ def _publish(request, state_dir, root, record):
     try:
         from huggingface_hub import HfApi
 
+        directory = Path(state_dir).parent.parent.parent  # <validator>/base-pools/<pool>/soup
+        token = (directory / PUBLISH_TOKEN).read_text().strip()
         bodies = json.loads((Path(state_dir) / "pool.json").read_text())["bodies"]
-        result = publish(record, root, repo, bodies=bodies, api=HfApi())
+        result = publish(record, root, repo, bodies=bodies, api=HfApi(token=token))
         print(
             f"soup week {record['week_id']}: published {repo} at {result['revision']}", flush=True
         )

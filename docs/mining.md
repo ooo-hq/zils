@@ -347,7 +347,8 @@ this way instead of the seats and crown above:
   stopped running does not pay old seats.
 - **The weekly base.** A validator whose `soup_weeks` entry for a pool names a
   Hugging Face repo (`"publish": "owner/name"`) uploads the week's soup there after
-  the judge, one commit per week tagged with the week id (for example `2026-w51`);
+  the judge, with the token in `hf-publish-token` in its validator folder (only the
+  upload reads it), one commit per week tagged with the week id (for example `2026-w51`);
   `main` is the latest week. A kept soup is uploaded again under the new week. The
   repo holds the weights, a model card and `zils-week.json`: the pool, week, round,
   soup hash, fitted temperature and each member's body hash, hotkey, repo and

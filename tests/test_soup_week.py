@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 from zils import soup_grade, soup_pool, soup_round, soup_week
 
@@ -853,6 +854,40 @@ class PublishTest(unittest.TestCase):
             self.publish(hub=FakeHub(fail=True))
         self.assertFalse((self.root / "2026-w48" / "published.json").exists())
         self.assertTrue(soup_week.unpublished(self.root, self.record))
+
+    def judged(self, token=None):
+        """A validator folder whose d3-mini weeks are this test's root, with the publish token."""
+        directory = self.root / "validator"
+        state = directory / "base-pools" / "d3-mini" / "soup"
+        (state / "weeks").mkdir(parents=True)
+        (state / "pool.json").write_text(json.dumps({"bodies": self.BODIES}))
+        (self.root / "2026-w48").rename(state / "weeks" / "2026-w48")
+        if token is not None:
+            (directory / soup_week.PUBLISH_TOKEN).write_text(token + "\n")
+        return state
+
+    def test_the_upload_uses_only_the_validators_publish_token_file(self):
+        state = self.judged(token="hf_weekly")
+        hub, made = FakeHub(), []
+
+        def api(**kwargs):
+            made.append(kwargs)
+            return hub
+
+        request = {"publish": "zils-ai/z3-mini-weekly"}
+        with mock.patch("huggingface_hub.HfApi", api):
+            soup_week._publish(request, state, state / "weeks", self.record)
+        self.assertEqual(made, [{"token": "hf_weekly"}])
+        self.assertEqual(len(hub.commits), 1)
+        self.assertTrue((state / "weeks" / "2026-w48" / "published.json").exists())
+
+    def test_without_the_token_file_nothing_is_uploaded_and_the_week_stays_unpublished(self):
+        state = self.judged()
+        request = {"publish": "zils-ai/z3-mini-weekly"}
+        with mock.patch("huggingface_hub.HfApi") as api:
+            soup_week._publish(request, state, state / "weeks", self.record)
+        api.assert_not_called()
+        self.assertTrue(soup_week.unpublished(state / "weeks", self.record))
 
     def test_only_a_week_with_a_soup_and_no_upload_is_unpublished(self):
         self.assertTrue(soup_week.unpublished(self.root, self.record))
