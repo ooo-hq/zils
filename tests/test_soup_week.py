@@ -465,6 +465,14 @@ class WeeksSettingTest(unittest.TestCase):
             {"d3-mini": {"sealed": str(Path("/v/sealed/set.jsonl").resolve()), "bar": 0.5}},
         )
 
+    def test_a_pool_may_name_the_repo_its_weekly_soup_is_published_to(self):
+        entry = {"sealed": "s.jsonl", "bar": 0.5, "publish": "zils-ai/z3-mini-weekly"}
+        got = soup_week.weeks({"soup_weeks": {"d3-mini": entry}}, "/v")["d3-mini"]
+        self.assertEqual(got["publish"], "zils-ai/z3-mini-weekly")
+        for repo in ("", "no-slash", 3, None):
+            with self.subTest(repo=repo), self.assertRaises(ValueError):
+                soup_week.weeks({"soup_weeks": {"d3-mini": {**entry, "publish": repo}}}, "/v")
+
     def test_anything_else_is_refused(self):
         for value in (
             [],
@@ -538,6 +546,44 @@ class EpochTest(unittest.TestCase):
         record.write_text("{}")
         self.assertEqual(self.epoch(), {self.POOL: {"week_id": "2026-w47", "recorded": True}})
         self.assertEqual(self.started, [])
+
+    def recorded_week(self, publish="zils-ai/z3-mini-weekly"):
+        """The Monday week is judged; its record has a soup and the setting names a repo."""
+        if publish:
+            self.config["soup_weeks"][self.POOL]["publish"] = publish
+        weeks = self.state(self.POOL) / "weeks"
+        (weeks / "2026-w47").mkdir(parents=True)
+        (weeks / "2026-w47" / "record.json").write_text(json.dumps({"members": [{"a": 1}]}))
+        (weeks / "request-2026-w47.json").write_text(json.dumps({"week_id": "2026-w47"}))
+        (weeks / "job.json").write_text(json.dumps({"week_id": "2026-w47", "starts": 1}))
+        return weeks
+
+    def test_an_unpublished_week_is_started_again_to_publish_it(self):
+        weeks = self.recorded_week()
+        summary = self.epoch()[self.POOL]
+        self.assertEqual(summary, {"week_id": "2026-w47", "recorded": True, "publishing": True})
+        self.assertEqual(self.started, [(self.POOL, weeks / "request-2026-w47.json")])
+        request = json.loads((weeks / "request-2026-w47.json").read_text())
+        self.assertEqual(request["publish"], "zils-ai/z3-mini-weekly")
+
+    def test_a_published_week_or_no_repo_starts_nothing(self):
+        weeks = self.recorded_week()
+        (weeks / "2026-w47" / "published.json").write_text("{}")
+        self.assertEqual(self.epoch()[self.POOL], {"week_id": "2026-w47", "recorded": True})
+        self.config["soup_weeks"][self.POOL].pop("publish")
+        (weeks / "2026-w47" / "published.json").unlink()
+        self.assertEqual(self.epoch()[self.POOL], {"week_id": "2026-w47", "recorded": True})
+        self.assertEqual(self.started, [])
+
+    def test_publishing_waits_for_a_nightly_round_and_gives_up_after_its_tries(self):
+        self.recorded_week()
+        self.job(self.state("d3-lite") / "job.json", round_id="d3-lite-2026-11-17")
+        self.assertIn("waiting", self.epoch()[self.POOL])
+        (self.state("d3-lite") / "job.json").unlink()
+        for _ in range(soup_week.MAX_STARTS):
+            self.epoch()
+        self.assertEqual(len(self.started), soup_week.MAX_STARTS)
+        self.assertIn("not published", self.epoch()[self.POOL]["error"])
 
     def test_no_setting_starts_nothing(self):
         self.config = {}
@@ -694,6 +740,125 @@ class ClosedSeatsTest(unittest.TestCase):
         self.assertEqual(asked, ["miner/b"])
         old = {"week_id": "2026-w46", "bodies": ["a"]}
         self.assertEqual(soup_week.closed_seats(self.WEEK, self.BODIES, check, old)["bodies"], [])
+
+
+class FakeHub:
+    """Stands in for huggingface_hub.HfApi: records each commit and tag; a commit's oid is its number."""
+
+    def __init__(self, fail=False):
+        self.commits, self.tags, self.fail = [], [], fail
+
+    def create_commit(self, *, repo_id, operations, commit_message):
+        if self.fail:
+            raise OSError("the hub is unreachable")
+        files = {}
+        for op in operations:
+            source = op.path_or_fileobj
+            files[op.path_in_repo] = (
+                Path(source).read_bytes() if isinstance(source, str) else source
+            )
+        self.commits.append({"repo": repo_id, "files": files, "message": commit_message})
+        return type("CommitInfo", (), {"oid": f"{len(self.commits):040x}"})()
+
+    def create_tag(self, *, repo_id, tag, revision, exist_ok):
+        self.tags.append((repo_id, tag, revision, exist_ok))
+
+
+class PublishTest(unittest.TestCase):
+    """The week's soup is published for miners to train from (ZIL-206)."""
+
+    BODIES = {
+        "a": {"hotkey": "hk-a", "repo": "miner/a", "revision": "1" * 40, "house": False},
+        "b": {"hotkey": "hk-b", "repo": "miner/b", "revision": "2" * 40, "house": False},
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        soup = self.root / "2026-w48" / "soup"
+        soup.mkdir(parents=True)
+        (soup / "model.safetensors").write_bytes(b"weights")
+        (soup / "config.json").write_text("{}")
+        (soup / "README.md").write_text("the chassis's own card")
+        self.record = {
+            "week_id": "2026-w48", "round_id": "d3-mini-2026-11-23", "passed": True,
+            "pool_id": "d3-mini", "soup_sha256": "f" * 64, "temperature": 1.17,
+            "members": [
+                {"hotkey": "hk-a", "body_sha256": "a", "rate": 1.0, "contribution": 2.0,
+                 "seat_weight": 0.16},
+                {"hotkey": "hk-b", "body_sha256": "b", "rate": 1.0, "contribution": 0.2,
+                 "seat_weight": 0.0},
+            ],
+            "trace": [{"secret": True}], "score": 61.66, "scope": "secret-scope",
+        }  # fmt: skip
+
+    def publish(self, record=None, hub=None):
+        hub = hub or FakeHub()
+        result = soup_week.publish(
+            record or self.record, self.root, "zils-ai/z3-mini-weekly", bodies=self.BODIES, api=hub
+        )
+        return hub, result
+
+    def test_the_soup_is_uploaded_in_one_commit_with_its_card_and_week_file_then_tagged(self):
+        hub, result = self.publish()
+        ((commit,),) = [hub.commits]
+        files = commit["files"]
+        self.assertEqual(commit["repo"], "zils-ai/z3-mini-weekly")
+        self.assertEqual(files["model.safetensors"], b"weights")
+        self.assertEqual(files["config.json"], b"{}")
+        card = files["README.md"].decode()
+        self.assertNotIn("chassis's own card", card)
+        self.assertIn("license: apache-2.0", card)
+        self.assertIn("2026-w48", card)
+        self.assertIn("miner/a", card)
+        week = json.loads(files[soup_week.WEEK_FILE])
+        self.assertEqual(week["week_id"], "2026-w48")
+        self.assertEqual(week["soup_sha256"], "f" * 64)
+        self.assertEqual(week["temperature"], 1.17)
+        self.assertEqual(
+            week["members"][0],
+            {"body_sha256": "a", "hotkey": "hk-a", "repo": "miner/a", "revision": "1" * 40},
+        )
+        for private in ("trace", "score", "scope", "contribution", "secret"):
+            self.assertNotIn(private, files[soup_week.WEEK_FILE].decode())
+        self.assertEqual(hub.tags, [("zils-ai/z3-mini-weekly", "2026-w48", "0" * 39 + "1", True)])
+        self.assertEqual(result, {"repo": "zils-ai/z3-mini-weekly", "tag": "2026-w48",
+                                  "revision": "0" * 39 + "1"})  # fmt: skip
+        saved = json.loads((self.root / "2026-w48" / "published.json").read_text())
+        self.assertEqual(saved, result)
+
+    def test_a_published_week_is_not_uploaded_again(self):
+        _, first = self.publish()
+        hub, again = self.publish()
+        self.assertEqual(hub.commits, [])
+        self.assertEqual(again, first)
+
+    def test_a_kept_soup_is_published_again_under_the_new_week(self):
+        kept = {**self.record, "week_id": "2026-w49", "passed": False, "kept_from": "2026-w48"}
+        hub, result = self.publish(kept)
+        (commit,) = hub.commits
+        self.assertEqual(commit["files"]["model.safetensors"], b"weights")
+        self.assertEqual(json.loads(commit["files"][soup_week.WEEK_FILE])["kept_from"], "2026-w48")
+        self.assertEqual(result["tag"], "2026-w49")
+        self.assertTrue((self.root / "2026-w49" / "published.json").exists())
+
+    def test_a_week_without_a_soup_publishes_nothing(self):
+        hub, result = self.publish({**self.record, "members": []})
+        self.assertIsNone(result)
+        self.assertEqual(hub.commits, [])
+
+    def test_a_failed_upload_records_nothing_so_it_is_tried_again(self):
+        with self.assertRaises(OSError):
+            self.publish(hub=FakeHub(fail=True))
+        self.assertFalse((self.root / "2026-w48" / "published.json").exists())
+        self.assertTrue(soup_week.unpublished(self.root, self.record))
+
+    def test_only_a_week_with_a_soup_and_no_upload_is_unpublished(self):
+        self.assertTrue(soup_week.unpublished(self.root, self.record))
+        self.assertFalse(soup_week.unpublished(self.root, {**self.record, "members": []}))
+        self.publish()
+        self.assertFalse(soup_week.unpublished(self.root, self.record))
 
 
 class RereadTest(unittest.TestCase):
