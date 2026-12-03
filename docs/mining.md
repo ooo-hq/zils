@@ -345,6 +345,26 @@ this way instead of the seats and crown above:
   the rest of the week; a network failure does not stop it.
 - A weekly soup whose round is more than 14 days old seats nobody, so a judge that
   stopped running does not pay old seats.
+- **The weekly base.** A validator whose `soup_weeks` entry for a pool names a
+  Hugging Face repo (`"publish": "owner/name"`) uploads the week's soup there after
+  the judge, with the token in `hf-publish-token` in its validator folder (only the
+  upload reads it), one commit per week tagged with the week id (for example `2026-w51`);
+  `main` is the latest week. A kept soup is uploaded again under the new week. The
+  repo holds the weights, a model card and `zils-week.json`: the pool, week, round,
+  soup hash, fitted temperature and each member's body hash, hotkey, repo and
+  revision (no sealed-set scores). The mini and lite weekly soups are published to
+  `zils-ai/z3-mini-weekly` and `zils-ai/z3-lite-weekly`. Train from the latest one:
+  a fine-tune of the current weekly soup is treated as a fine-tune of an allowed
+  base, like one of tonight's soup.
+
+  ```bash
+  zils-miner weekly-base --pool d3-mini            # the latest week
+  zils-miner weekly-base --pool d3-lite --week 2026-w51 --local-dir ./w51
+  ```
+
+  The command needs no wallet. It checks that the weights hash to the soup hash in
+  `zils-week.json` and, for the week the soup feed shows, that the validator's
+  public week names the same hash; it prints the folder and which check it made.
 
 **Pool shares.** The launch configuration (`zils/data/base-pools-launch.json`)
 gives the base pools 80% of all emissions and the adapter track the other 20%.

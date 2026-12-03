@@ -36,6 +36,12 @@ CAPACITY_TRIES = 120  # GPU-busy retries (one poll apart) before the judge gives
 JUDGE_WEEKDAY = 0  # the judge takes the nightly round whose day is a Monday
 MAX_STARTS = 5  # starts of one week's judge before the week is skipped (it may give way and resume)
 MAX_WEEK_DAYS = 14  # a week's seats are paid this long after its round; then they burn
+# The token the upload uses, in the validator's folder, readable by the validator user only. Nothing
+# else reads it, so body and model downloads never carry it, and installing it needs no restart.
+PUBLISH_TOKEN = "hf-publish-token"
+WEEK_FILE = "zils-week.json"  # the published week's public facts, beside its weights (ZIL-206)
+WEEKLY_REPOS = {"d3-mini": "zils-ai/z3-mini-weekly", "d3-lite": "zils-ai/z3-lite-weekly"}
+TIERS = {"d3-lite": "z3-lite", "d3-mini": "z3-mini", "d3-flash": "z3-flash", "d3": "z3"}
 
 
 def add_left_out(members, left_out, evaluate, *, margin=JOIN, tries=TRIES, max_members=MAX_MEMBERS):
@@ -421,8 +427,10 @@ def run(path, stop=None):
     config, state_dir, runner = request["config"], Path(request["state_dir"]), request["runner"]
     root, week_id = state_dir / "weeks", request["week_id"]
     done = root / week_id / "record.json"
-    if done.exists():
-        return json.loads(done.read_text())
+    if done.exists():  # started again only to publish it (``epoch``)
+        record = json.loads(done.read_text())
+        _publish(request, state_dir, root, record)
+        return record
     log = root / "week.log"
     log.parent.mkdir(parents=True, exist_ok=True)
 
@@ -495,6 +503,7 @@ def run(path, stop=None):
                 _write(root / week_id / "report.json", report, 0o600)
         except Exception as error:  # noqa: BLE001
             print(f"soup week {week_id}: no report ({error!r})", flush=True)
+    _publish(request, state_dir, root, record)
     seated = sum(1 for m in record["members"] if m["seat_weight"] > 0)
     print(
         f"soup week {week_id}: {'passed' if record['passed'] else 'kept the current soup'}, "
@@ -517,7 +526,8 @@ def week_of(day):
 def weeks(config, directory):
     """The validator's local ``soup_weeks`` setting, {pool: {"sealed": the sealed set's path,
     resolved against the validator ``directory``, "bar": points a new soup must gain on the current
-    weekly soup}}. Without it no pool has a weekly judge."""
+    weekly soup}}, plus "publish", the Hugging Face repo the week's soup is uploaded to, for the
+    validator that publishes it (ZIL-206). Without it no pool has a weekly judge."""
     value = config.get("soup_weeks", {})
     if not isinstance(value, dict):
         raise ValueError("soup_weeks must map pools to their sealed set and bar")
@@ -525,15 +535,24 @@ def weeks(config, directory):
     for pool, entry in value.items():
         if (
             not isinstance(entry, dict)
-            or set(entry) != {"sealed", "bar"}
+            or not {"sealed", "bar"} <= set(entry) <= {"sealed", "bar", "publish"}
             or not isinstance(entry["sealed"], str)
             or not entry["sealed"]
             or type(entry["bar"]) not in (int, float)
             or entry["bar"] < 0
         ):
             raise ValueError("a soup_weeks entry needs sealed (a path) and bar (0 or more)")
+        publish = entry.get("publish")
+        if "publish" in entry and (
+            not isinstance(publish, str)
+            or len(publish.split("/")) != 2
+            or not all(publish.split("/"))
+        ):
+            raise ValueError("a soup_weeks publish is a Hugging Face repo, owner/name")
         sealed = str((Path(directory) / entry["sealed"]).resolve())
         out[pool] = {"sealed": sealed, "bar": float(entry["bar"])}
+        if publish:
+            out[pool]["publish"] = publish
     return out
 
 
@@ -555,6 +574,137 @@ def public_week(record):
             for m in record["members"]
         ],
     }
+
+
+def week_file(record, bodies):
+    """The published week's public facts (``WEEK_FILE``): which soup it is, from which bodies, and
+    the hash miners check it against. Sealed-set scores, contributions and the trace stay private."""
+    members = []
+    for m in record["members"]:
+        info = bodies.get(m["body_sha256"], {})
+        members.append(
+            {
+                "body_sha256": m["body_sha256"],
+                "hotkey": m["hotkey"],
+                "repo": info.get("repo"),
+                "revision": info.get("revision"),
+            }
+        )
+    return {
+        "pool_id": record["pool_id"],
+        "week_id": record["week_id"],
+        "round_id": record["round_id"],
+        "kept_from": record.get("kept_from"),
+        "soup_sha256": record["soup_sha256"],
+        "temperature": record["temperature"],
+        "members": members,
+    }
+
+
+def week_card(week, repo):
+    """The model card of a published weekly soup (``week_file``'s facts)."""
+    tier = TIERS.get(week["pool_id"], week["pool_id"])
+    rows = "".join(
+        f"| [{m['repo']}](https://huggingface.co/{m['repo']}/tree/{m['revision']}) @ "
+        f"`{m['revision'][:7]}` | `{m['body_sha256'][:12]}` |\n"
+        if m["repo"] and m["revision"]
+        else f"| (not recorded) | `{m['body_sha256'][:12]}` |\n"
+        for m in week["members"]
+    )
+    kept = (
+        f"The judge kept the soup of {week['kept_from']}; these are the same weights.\n\n"
+        if week.get("kept_from")
+        else ""
+    )
+    return (
+        "---\nlicense: apache-2.0\ntags:\n  - decision-model\n  - model-soup\n  - merge\n"
+        f"  - zils\nlibrary_name: transformers\n---\n\n# {tier} weekly soup, {week['week_id']}\n\n"
+        f"The {tier} mining base for the week after {week['week_id']}: the weekly soup the weekly "
+        "judge of the validator publishing this repo picked on its private sealed set, a plain weight average of the "
+        "bodies below, which miners trained and published. Miners train from it; it is **not** a "
+        f"{tier} release, and customer training and serving stay on the released model.\n\n"
+        f"{kept}| Ingredient | Body hash |\n|---|---|\n{rows}\n"
+        f"- **Soup hash:** `{week['soup_sha256']}` (`zils.soup.soup_hash` of the weights)\n"
+        f"- **Temperature:** {week['temperature']} (fitted on the sealed set, in the metadata)\n"
+        f"- **Round:** {week['round_id']}\n\n"
+        "Each ingredient keeps its own permissive licence (Apache-2.0, MIT or BSD, which the "
+        "validator requires of every body); see its repository.\n\n"
+        f"Download a week with `zils-miner weekly-base --pool {week['pool_id']}` (add `--week "
+        f"{week['week_id']}` for this one), which checks the soup hash. Each week is a tag of "
+        f"[{repo}](https://huggingface.co/{repo}); `main` is the latest.\n"
+    )
+
+
+def unpublished(root, record):
+    """Whether ``record``'s week has a soup that is not uploaded yet (no ``published.json``)."""
+    if not record.get("members"):
+        return False
+    return not (Path(root) / record["week_id"] / "published.json").exists()
+
+
+def publish(record, root, repo, *, bodies, api):
+    """Upload the week's soup (``soup_folder``) to the Hugging Face ``repo`` in one commit, with its
+    card and ``WEEK_FILE``, and tag it with the week id; ``main`` is then the latest week. A kept
+    soup is uploaded again under the new week (the hub stores the same files once). Records the
+    upload in ``<week>/published.json`` and returns it; a week already uploaded is not uploaded
+    again, and a week with no soup returns None. ``api`` is a ``huggingface_hub.HfApi``."""
+    from huggingface_hub import CommitOperationAdd
+
+    folder = soup_folder(root, record)
+    if folder is None:
+        return None
+    done = Path(root) / record["week_id"] / "published.json"
+    if done.exists():
+        return json.loads(done.read_text())
+    week = week_file(record, bodies)
+    own = {"README.md", WEEK_FILE}
+    operations = [
+        CommitOperationAdd(
+            path_in_repo=path.relative_to(folder).as_posix(), path_or_fileobj=str(path)
+        )
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and path.relative_to(folder).as_posix() not in own
+    ]
+    operations += [
+        CommitOperationAdd(
+            path_in_repo="README.md", path_or_fileobj=week_card(week, repo).encode()
+        ),
+        CommitOperationAdd(
+            path_in_repo=WEEK_FILE,
+            path_or_fileobj=(json.dumps(week, indent=1, sort_keys=True) + "\n").encode(),
+        ),
+    ]
+    tier = TIERS.get(record["pool_id"], record["pool_id"])
+    commit = api.create_commit(
+        repo_id=repo,
+        operations=operations,
+        commit_message=f"{tier} weekly soup {record['week_id']}",
+    )
+    api.create_tag(repo_id=repo, tag=record["week_id"], revision=commit.oid, exist_ok=True)
+    result = {"repo": repo, "tag": record["week_id"], "revision": commit.oid}
+    _write(done, result)
+    return result
+
+
+def _publish(request, state_dir, root, record):
+    """``publish`` for the judge's request, when it names a repo, with the token in the
+    validator's ``PUBLISH_TOKEN`` file; a failure (that file missing too) is logged and the
+    validator loop starts it again later (``epoch``). Never holds up the week or its pay."""
+    repo = request.get("publish")
+    if not repo or not unpublished(root, record):
+        return
+    try:
+        from huggingface_hub import HfApi
+
+        directory = Path(state_dir).parent.parent.parent  # <validator>/base-pools/<pool>/soup
+        token = (directory / PUBLISH_TOKEN).read_text().strip()
+        bodies = json.loads((Path(state_dir) / "pool.json").read_text())["bodies"]
+        result = publish(record, root, repo, bodies=bodies, api=HfApi(token=token))
+        print(
+            f"soup week {record['week_id']}: published {repo} at {result['revision']}", flush=True
+        )
+    except Exception as error:  # noqa: BLE001
+        print(f"soup week {record['week_id']}: not published ({type(error).__name__})", flush=True)
 
 
 def closed_seats(week, bodies, listed, before):
@@ -600,9 +750,10 @@ def attach(config, directory, pool, decision, *, now):
     return {**decision, "week": week}
 
 
-def new_request(nightly, sealed, week_id, bar):
+def new_request(nightly, sealed, week_id, bar, publish=None):
     """The judge's request for the nightly round whose request is ``nightly``: that round's pool
-    config, state and runner, pinned to its ``round_id``."""
+    config, state and runner, pinned to its ``round_id``, and the repo the week's soup is
+    published to (``publish``), if any."""
     return {
         "config": nightly["config"],
         "state_dir": nightly["state_dir"],
@@ -611,6 +762,7 @@ def new_request(nightly, sealed, week_id, bar):
         "sealed": str(Path(sealed).resolve()),
         "week_id": week_id,
         "bar": float(bar),
+        **({"publish": publish} if publish else {}),
     }
 
 
@@ -654,6 +806,7 @@ def epoch(config, directory, *, start):
             summary[pool], root = {"week_id": week_id}, state / "weeks"
             if (root / week_id / "record.json").exists():
                 summary[pool]["recorded"] = True
+                summary[pool].update(_epoch_publish(pool, entry, root, week_id, directory, start))
                 continue
             job = (
                 json.loads((root / "job.json").read_text()) if (root / "job.json").exists() else {}
@@ -674,7 +827,12 @@ def epoch(config, directory, *, start):
             else:
                 nightly = json.loads((state / f"request-{round_id}.json").read_text())
                 path = root / f"request-{week_id}.json"
-                _write(path, new_request(nightly, entry["sealed"], week_id, entry["bar"]))
+                _write(
+                    path,
+                    new_request(
+                        nightly, entry["sealed"], week_id, entry["bar"], entry.get("publish")
+                    ),
+                )
                 job = {"week_id": week_id, "starts": starts + 1}
                 _write(root / "job.json", {**job, "pid": None})  # a start counts even if it fails
                 pid = start(pool, path)
@@ -684,6 +842,34 @@ def epoch(config, directory, *, start):
         except Exception as error:  # one pool's judge must never stop the validator's weights
             summary.setdefault(pool, {})["error"] = f"{type(error).__name__}: {error}"[:400]
     return summary
+
+
+def _epoch_publish(pool, entry, root, week_id, directory, start):
+    """For ``epoch``: start a judged week again to upload its soup when its setting names a repo
+    and the upload has not happened (it failed, or the judge ran before the repo was set). Same
+    rules as the judge: never beside a nightly round or another judge, ``MAX_STARTS`` tries."""
+    from . import soup_pool
+
+    record = json.loads((root / week_id / "record.json").read_text())
+    if not entry.get("publish") or not unpublished(root, {**record, "week_id": week_id}):
+        return {}
+    job = json.loads((root / "job.json").read_text()) if (root / "job.json").exists() else {}
+    tries = job.get("publish_starts", 0) if job.get("week_id") == week_id else 0
+    if tries and soup_pool._alive(job.get("pid"), job.get("pid_started")):
+        return {"publishing": True}
+    if tries >= MAX_STARTS:
+        raise RuntimeError(f"week {week_id} not published after {tries} tries")
+    if _round_running(directory):
+        return {"waiting": "a nightly round is running"}
+    if other := _judge_running(directory):
+        return {"waiting": f"the {other} judge is running"}
+    path = root / f"request-{week_id}.json"
+    _write(path, {**json.loads(path.read_text()), "publish": entry["publish"]})
+    job = {**job, "week_id": week_id, "publish_starts": tries + 1}
+    _write(root / "job.json", {**job, "pid": None})
+    pid = start(pool, path)
+    _write(root / "job.json", {**job, "pid": pid, "pid_started": soup_pool._started(pid) if pid else None})  # fmt: skip
+    return {"publishing": True}
 
 
 def background():

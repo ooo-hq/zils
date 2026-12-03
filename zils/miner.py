@@ -32,7 +32,7 @@ from pathlib import Path
 
 import zils
 
-from . import bodies, commitments, models, testnet
+from . import bodies, commitments, models, soup, soup_week, testnet
 
 NETUID = 579
 REQUIRED_MODULES = ("bittensor", "bittensor_wallet", "huggingface_hub", "kev", "torch")
@@ -375,6 +375,66 @@ def download_body(repo, revision, hotkey, pool=bodies.MINI_POOL):
         repo_id=repo, revision=revision, cache_dir=hf_cache(), allow_patterns=list(BODY_FILES)
     )
     return Path(folder)
+
+
+def _feed_week(feed, pool):
+    """The validator's public week for ``pool`` from a soup feed: a validator's own ``/soup``
+    ({"pools": {pool: {"week"}}}) or the hosted API's ({"tiers": [{"pool", "week"}]}); None if
+    it has none."""
+    if isinstance(feed.get("pools"), dict):
+        entry = feed["pools"].get(pool) or {}
+    else:
+        entry = next((t for t in feed.get("tiers") or [] if t.get("pool") == pool), {})
+    week = entry.get("week")
+    return week if isinstance(week, dict) else None
+
+
+def _read_feed(url):
+    with protocol_opener().open(url, timeout=10) as response:
+        return json.loads(response.read(16 * 1024**2))
+
+
+def protocol_opener():
+    from . import protocol
+
+    return protocol.opener()
+
+
+def weekly_base(pool, week, feed_url, *, download=None, fetch_feed=_read_feed, local_dir=None):
+    """Download ``pool``'s weekly soup, the base miners train from (ZIL-206): ``week``'s tag of
+    its repo, or ``main`` for the latest. Checks that the weights hash to the soup hash in the
+    repo's week file and, when the soup feed at ``feed_url`` shows that same week, that the
+    validator's public week names the same hash. Returns (folder, "validator" or "week file", the
+    second source the hash was checked against)."""
+    repo = soup_week.WEEKLY_REPOS.get(pool)
+    if repo is None:
+        raise ValueError(
+            f"{pool} has no weekly base; pools with one: {', '.join(soup_week.WEEKLY_REPOS)}"
+        )
+    if download is None:
+        from huggingface_hub import snapshot_download as download
+    kwargs = {"repo_id": repo, "revision": week or "main"}
+    kwargs.update({"local_dir": local_dir} if local_dir else {"cache_dir": hf_cache()})
+    folder = Path(download(**kwargs))
+    info = json.loads((folder / soup_week.WEEK_FILE).read_text())
+    got = soup.soup_hash(folder)
+    if got != info["soup_sha256"]:
+        raise ValueError(
+            f"the downloaded weights hash to {got}, which does not match the week file's "
+            f"{info['soup_sha256']}; delete {folder} and download again"
+        )
+    try:
+        public = _feed_week(fetch_feed(feed_url), pool)
+    except (OSError, ValueError):
+        public = None
+    if public is None or public.get("week_id") != info["week_id"]:
+        return folder, "week file"
+    if public.get("soup_sha256") != info["soup_sha256"]:
+        raise ValueError(
+            f"the validator's week {info['week_id']} names soup {public.get('soup_sha256')}, not the "
+            f"repo's {info['soup_sha256']}; do not train from it and report it"
+        )
+    return folder, "validator"
 
 
 def check_remote_body(repo, revision, folder):
@@ -1162,6 +1222,28 @@ def main(argv=None):
         "--validator-hotkey",
         help="the validator's hotkey (SS58), to check its reply (default: the relay's validator)",
     )
+    weekly = commands.add_parser(
+        "weekly-base",
+        help="download a soup pool's weekly soup, the base to train from, and check its hash",
+        description="Download the weekly soup of a soup pool (the week's tag of its Hugging Face"
+        " repo, or the latest) and check its weights against the soup hash in its week file and,"
+        " for the latest week, against the validator's public week in the soup feed"
+        ' (docs/mining.md, "Weekly soup"). Needs no wallet.',
+    )
+    weekly.add_argument(
+        "--pool", default=bodies.MINI_POOL, choices=sorted(soup_week.WEEKLY_REPOS),
+        help="soup pool (default %(default)s)",
+    )  # fmt: skip
+    weekly.add_argument(
+        "--week", help="the week to download, for example 2026-w51 (default: latest)"
+    )
+    weekly.add_argument("--local-dir", help="download into this folder instead of the cache")
+    weekly.add_argument(
+        "--feed",
+        default="https://training.zils.ai/v1/network/soup",
+        help="the soup feed to check the hash against; a validator's /soup works too"
+        " (default: %(default)s)",
+    )
     page = commands.add_parser(
         "dashboard",
         help="open a private web page with your round reports and customer jobs",
@@ -1246,6 +1328,10 @@ def main(argv=None):
             return
         if args.command == "update":
             update()
+            return
+        if args.command == "weekly-base":
+            folder, checked = weekly_base(args.pool, args.week, args.feed, local_dir=args.local_dir)
+            print(f"{folder}\n(hash checked against the {checked})", flush=True)
             return
         if args.command == "commit-body" and args.check:
             check_body(args)
