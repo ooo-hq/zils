@@ -467,7 +467,10 @@ A hold ends early when the holder's claim fails or is explained by earlier bodie
 Fine-tunes are welcome, including fine-tunes of house models, the current soup
 or the release (the pool's served model, whose body is the chassis body); they
 are paid at the trainer rate. These three are the allowed bases: what a body
-changes beyond them is its own work.
+changes beyond them is its own work. A validator with a weekly judge also counts
+the current weekly soup as an allowed base, so a fine-tune of the weekly soup is
+treated like a fine-tune of tonight's soup after tonight's soup has changed, and
+is credited against the weekly soup when that is what it started from.
 
 The copy check rejects a body that is a near-exact copy (cosine at least 0.999
 between weight-change sketches) of an earlier body by another hotkey, a house

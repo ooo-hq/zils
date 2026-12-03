@@ -146,10 +146,11 @@ def fine_tune_bases(shares, house):
     most the scout rate}).
 
     ``shares`` is {body: {base: share}} from ``soup_copies.base_shares`` with bases named
-    ``house:<sha256>``, ``public:<repo>``, ``soup`` (the soup the body was admitted against) and
-    ``release``. A body mostly made of allowed bases is credited against each of them that explains
-    enough of it (``base_contributions``). If a listed public model is one of them, the body is
-    paid as a scout instead, since listed models are not graded. House bodies and bodies mostly
+    ``house:<sha256>``, ``public:<repo>``, ``soup`` (the soup the body was admitted against),
+    ``week`` (the weekly soup it was admitted beside, when that differed) and ``release``. A body
+    mostly made of allowed bases is credited against each of them that explains enough of it
+    (``base_contributions``). If a listed public model is one of them, the body is paid as a scout
+    instead, since listed models are not graded. House bodies and bodies mostly
     their own are in neither result.
     """
     named, scouts = {}, set()
@@ -167,6 +168,22 @@ def fine_tune_bases(shares, house):
 def admission_soup(info, known):
     """The members of the soup a body was admitted against that are still known, sorted."""
     return tuple(sorted(s for s in info.get("admitted_soup", ()) if s in known))
+
+
+def admission_week(info, known):
+    """The members of the weekly soup a body was admitted beside that are still known, sorted."""
+    return tuple(sorted(s for s in info.get("admitted_week", ()) if s in known))
+
+
+def weekly_soup(state_dir, known):
+    """The members of the pool's current weekly soup (``weeks/week.json``, ZIL-204) that are known
+    bodies, sorted; () without a weekly judge or before its first soup. Miners are told to train
+    from it (ZIL-206), so intake and the fine-tune credit treat it as an allowed base."""
+    path = Path(state_dir) / "weeks" / "week.json"
+    if not path.exists():
+        return ()
+    members = json.loads(path.read_text()).get("members") or []
+    return tuple(sorted(m["body_sha256"] for m in members if m["body_sha256"] in known))
 
 
 def admission_key(members):
@@ -534,7 +551,7 @@ def _folder_bytes(path, pattern="*"):
 
 def _intake(
     state, snapshot, *, chassis, base, download, copies, folder, limits=None, progress=None,
-    save=lambda progress: None, round_id=None, residual=None,
+    save=lambda progress: None, round_id=None, residual=None, week=(),
 ):  # fmt: skip
     """Admit new zilsb2 commitments in commitment order. Returns (new, rejected, refused, failed).
 
@@ -551,7 +568,10 @@ def _intake(
     cannot starve intake; a claim whose download fails in ``TRANSPORT_STRIKES`` separate rounds
     (``round_id``) is retired as failed (the claim, never the hash). ``residual(sha256, folder, *,
     soup)``, when given, measures an admitted body's share beyond the house bodies, listed models,
-    soup and release (``soup_copies.base_residual``), kept as ``base_residual`` for its rate. ``progress`` holds the outcome of each claim so far and is passed to ``save`` after every
+    soup and release (``soup_copies.base_residual``), kept as ``base_residual`` for its rate.
+    ``week`` is the weekly soup's members (``weekly_soup``): an allowed base for ``copies`` and
+    ``residual`` like tonight's soup, kept as ``admitted_week`` when it differs from it (ZIL-206).
+    ``progress`` holds the outcome of each claim so far and is passed to ``save`` after every
     claim, so a round cut off by its deadline resumes without downloading a claim twice.
     """
     from . import bodies
@@ -618,7 +638,7 @@ def _intake(
             ordered, ahead, state, known, new, rejected, failed, refused, progress, save, limits,
             prior_rejected, prior_failed, prior_backoff, prior_transient, prior_explained, index,
             max_new, max_claims, max_bytes, backoff_rounds, chassis, base, copies, folder,
-            round_id, residual,
+            round_id, residual, week,
         )  # fmt: skip
     finally:
         ahead.close()
@@ -721,7 +741,7 @@ def _intake_claims(
     ordered, ahead, state, known, new, rejected, failed, refused, progress, save, limits,
     prior_rejected, prior_failed, prior_backoff, prior_transient, prior_explained, index,
     max_new, max_claims, max_bytes, backoff_rounds, chassis, base, copies, folder, round_id,
-    residual,
+    residual, week,
 ):  # fmt: skip
     from . import bodies
 
@@ -800,10 +820,15 @@ def _intake_claims(
                 max_bytes=limits.get("max_body_bytes"),
             )  # fmt: skip
             soup = tuple(s for s in state["members"] if s in known)
-            reason = copies(sha, partial, earlier, soup=soup) if copies is not None else None
+            weekly = week if sorted(week) != sorted(soup) else ()  # never the same base twice
+            reason = (
+                copies(sha, partial, earlier, soup=soup, week=weekly)
+                if copies is not None
+                else None
+            )
             measured = None
             if not reason and residual is not None:
-                measured = residual(sha, partial, soup=soup)
+                measured = residual(sha, partial, soup=soup, week=weekly)
             if reason == "explained by earlier":
                 # A judgement on today's pool, not on the weights: never a hash ban.
                 refused[uid] = f"copy: {reason}; retried when the claim changes or one of the "
@@ -836,6 +861,8 @@ def _intake_claims(
                     new[sha]["base_residual"] = measured
                 if soup:  # the soup a fine-tune of the soup started from
                     new[sha]["admitted_soup"] = list(soup)
+                if weekly:  # the weekly soup, which a fine-tune may have started from instead
+                    new[sha]["admitted_week"] = list(weekly)
         finally:
             shutil.rmtree(partial, ignore_errors=True)
         progress["done"].append(uid)
@@ -1173,13 +1200,14 @@ def run(
             members = [sketch(s) for s in soup]
             return sum(members) / len(members) if members else None
 
-        def residual(sha, body, *, soup):
+        def residual(sha, body, *, soup, week=()):
             # Listed public models count as bases, so a mix of the soup and one is not a trainer's.
             return soup_copies.base_residual(
                 sketches(sha, body),
                 house=[*(sketch(s) for s in sorted(house)), *(e["sketch"] for e in public)],
                 soup=soup_sketch(soup),
                 release=release(),
+                week=soup_sketch(week),
             )
 
         public = []
@@ -1197,11 +1225,12 @@ def run(
 
         if copies is None:
 
-            def copies(sha, body, earlier, *, soup):
+            def copies(sha, body, earlier, *, soup, week=()):
                 return soup_copies.is_copy(
                     sketches(sha, body),
                     [sketch(s) for s in earlier],
                     soup=soup_sketch(soup),
+                    week=soup_sketch(week),
                     release=release(),
                     house=[sketch(s) for s in sorted(house)],
                     public=[entry["sketch"] for entry in public],
@@ -1226,7 +1255,7 @@ def run(
 
         if bases is None:
 
-            def bases(sha, *, soup):
+            def bases(sha, *, soup, week=()):
                 named = {f"house:{h}": sketch(h) for h in sorted(house)}
                 named.update(
                     (f"public:{e['repo']}", e["sketch"])
@@ -1235,6 +1264,8 @@ def run(
                 )
                 if soup:
                     named["soup"] = soup_sketch(soup)
+                if week:
+                    named["week"] = soup_sketch(week)
                 named["release"] = release()
                 return soup_copies.base_shares(sketch(sha), named)
 
@@ -1259,6 +1290,7 @@ def run(
         new, rejected, refused, failed = _intake(
             state, snapshot, chassis=chassis, base=base, download=download, copies=copies,
             folder=folder, limits=limits, round_id=round_id, residual=residual,
+            week=weekly_soup(state_dir, known),
             progress=_read_json(round_dir / "intake-progress.json", None),
             save=lambda progress: _write_json(round_dir / "intake-progress.json", progress),
         )  # fmt: skip
@@ -1508,8 +1540,9 @@ def run(
     else:
         # A body's soup base is the soup it was admitted against, never one built from it.
         started = {sha: admission_soup(known[sha], known) for sha in pool if sha not in house}
+        weekly = {sha: admission_week(known[sha], known) for sha in started}
         named, scouts = fine_tune_bases(
-            {sha: bases(sha, soup=started[sha]) for sha in started}, house
+            {sha: bases(sha, soup=started[sha], week=weekly[sha]) for sha in started}, house
         )
         for sha in scouts:
             rate_map[sha] = min(rate_map[sha], SCOUT_RATE)
@@ -1571,9 +1604,10 @@ def run(
             if name.startswith("house:"):
                 body = name.removeprefix("house:")
                 return body if body in solo else None
-            if len(started[sha]) == 1 and started[sha][0] in solo:
-                return started[sha][0]
-            return admission_copy(started[sha])
+            soup_members = weekly[sha] if name == "week" else started[sha]
+            if len(soup_members) == 1 and soup_members[0] in solo:
+                return soup_members[0]
+            return admission_copy(soup_members)
 
         # Every fine-tune in the pool, seated or not: the copy of a soup is made while its bodies
         # are still on disk.
@@ -1796,9 +1830,10 @@ def _finish(state_dir, round_dir, ledger):
             info["pruned"] = True
     # A kept copy of an admission soup goes once no body still on disk was admitted against it.
     needed = {
-        admission_key(admission_soup(info, state["bodies"]))
+        admission_key(members(info, state["bodies"]))
         for info in state["bodies"].values()
         if not info.get("pruned")
+        for members in (admission_soup, admission_week)
     }
     for copy in (state_dir / "admission").glob("*"):
         if copy.name not in needed:
