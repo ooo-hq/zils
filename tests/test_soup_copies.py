@@ -259,6 +259,21 @@ class IsCopyTest(unittest.TestCase):
         self.assertGreater(soup_copies.explained_share(tuned, self.earlier), 0.5)
         self.assertIsNone(soup_copies.is_copy(tuned, self.earlier, soup=soup))
 
+    def test_a_fine_tune_of_the_weekly_soup_is_allowed_when_the_nightly_soup_moved_on(self):
+        # The weekly soup is two other hotkeys' bodies; tonight's soup is the third alone (ZIL-206).
+        week, night = (self.earlier[0] + self.earlier[1]) / 2, self.earlier[2]
+        tuned = week + 0.3 * self.fresh
+        explained = "explained by earlier"
+        self.assertEqual(soup_copies.is_copy(tuned, self.earlier, soup=night), explained)
+        self.assertIsNone(soup_copies.is_copy(tuned, self.earlier, soup=night, week=week))
+        got = soup_copies.base_residual(tuned, soup=night, week=week)
+        self.assertAlmostEqual(got, 1 - soup_copies.explained_share(tuned, [night, week]))
+
+    def test_a_near_exact_re_upload_of_the_weekly_soup_is_banned(self):
+        week = (self.earlier[0] + self.earlier[1]) / 2
+        got = soup_copies.is_copy(week + self.noise, [], soup=self.earlier[2], week=week)
+        self.assertEqual(got, "weekly soup re-upload")
+
     def test_a_fine_tune_of_a_release_of_other_hotkeys_bodies_is_allowed(self):
         release = (self.earlier[0] + self.earlier[1]) / 2
         tuned = release + 0.3 * self.fresh

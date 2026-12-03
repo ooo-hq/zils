@@ -198,15 +198,16 @@ def base_shares(target, bases) -> dict:
     }
 
 
-def _allowed(house, soup, release):
-    return [*house, *(base for base in (soup, release) if base is not None)]
+def _allowed(house, soup, release, week=None):
+    return [*house, *(base for base in (soup, release, week) if base is not None)]
 
 
-def base_residual(target, *, house=(), soup=None, release=None) -> float:
+def base_residual(target, *, house=(), soup=None, release=None, week=None) -> float:
     """The share of a body's change (squared norm) left after fitting it on the allowed bases: the
-    house bodies, the current soup and the release (non-negative least squares). A body that is
-    almost all allowed bases has little of its own; a real fine-tune of one keeps about 10%."""
-    return 1.0 - explained_share(target, _allowed(house, soup, release))
+    house bodies, the current soup, the release and the weekly soup (non-negative least squares).
+    A body that is almost all allowed bases has little of its own; a real fine-tune of one keeps
+    about 10%."""
+    return 1.0 - explained_share(target, _allowed(house, soup, release, week))
 
 
 def is_copy(
@@ -217,6 +218,7 @@ def is_copy(
     *,
     house=(),
     public=(),
+    week=None,
     explained=None,
     cosine_max=0.999,
     others_max=0.3,
@@ -242,7 +244,10 @@ def is_copy(
     fine-tune of one is never a copy of another hotkey's re-upload of it. Unlike the other bases,
     re-uploading one is allowed (it is a scout's work, paid at the scout rate): a body within
     `scout_cosine` of a listed model is refused only when an earlier body still in the pool is a
-    near re-upload of the same model, as explained by that earlier body (the first scout wins)."""
+    near re-upload of the same model, as explained by that earlier body (the first scout wins).
+
+    `week` (the weekly soup, the base miners train from) is an allowed base like the current soup,
+    so a fine-tune of it is not a copy once tonight's soup has moved on (ZIL-206)."""
     target = np.asarray(target, dtype=np.float64)
     if not np.any(target):
         return "no change from the base"
@@ -250,7 +255,11 @@ def is_copy(
         return "cosine"
     if any(cosine(target, h) >= cosine_max for h in house):
         return "house re-upload"
-    for label, other in (("soup re-upload", soup), ("release re-upload", release)):
+    for label, other in (
+        ("soup re-upload", soup),
+        ("release re-upload", release),
+        ("weekly soup re-upload", week),
+    ):
         if other is not None and cosine(target, other) >= cosine_max:
             return label
     explained = list(earlier if explained is None else explained)
@@ -260,7 +269,7 @@ def is_copy(
         ):
             return "explained by earlier"
     if explained:
-        allowed = _allowed([*house, *public], soup, release)
+        allowed = _allowed([*house, *public], soup, release, week)
         own = 1.0 - explained_share(target, allowed)  # the share beyond the allowed bases
         if own > 1e-9:
             beyond = explained_share(target, [*explained, *allowed]) - (1.0 - own)

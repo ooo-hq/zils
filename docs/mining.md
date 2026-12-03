@@ -213,7 +213,8 @@ Validators run one soup round per day for each open soup pool:
    fine-tunes of the same house ingredient share that change and are not copies of
    each other); and a behavioural twin of a pool body (near-identical answers,
    temperature-scaled copies included). **You may fine-tune the current soup or
-   the release**, as well as a house ingredient: the change you add is measured
+   the release**, as well as a house ingredient and, with a weekly soup, the
+   current weekly soup: the change you add is measured
    from them, so a fine-tune is not refused because the soup contains other
    miners' bodies, and it is paid as a trainer body. Re-weighting the seated
    bodies, or re-uploading one with small changes, is refused.
