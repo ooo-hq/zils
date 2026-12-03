@@ -569,7 +569,8 @@ class SoupRunTest(unittest.TestCase):
     def test_copies_hook_rejects_before_screening(self):
         seen = []
 
-        def copies(sha, folder, earlier, *, soup):
+        def copies(sha, folder, earlier, *, soup, week):
+            self.assertEqual(week, ())  # no weekly soup in this pool
             seen.append((sha, set(earlier), soup))
             return "copy of an earlier body" if sha == self.r.sha["weak"] else None
 
@@ -765,7 +766,7 @@ class SoupRunTest(unittest.TestCase):
         self.assertEqual(set(self.by_body(record)), {self.r.sha["t1"], self.r.sha["t2"]})
 
     def test_any_exception_from_one_body_rejects_that_body_only(self):
-        def copies(sha, folder, earlier, *, soup):
+        def copies(sha, folder, earlier, *, soup, week):
             if sha == self.r.sha["weak"]:
                 raise RuntimeError("sketch blew up")
             return None
@@ -1449,6 +1450,50 @@ class SoupRunTest(unittest.TestCase):
         self.assertEqual(record["rates"][sha], 1.0)
         state = json.loads((r.state / "pool.json").read_text())
         self.assertGreater(state["bodies"][sha]["base_residual"], 0.05)
+
+    def weekly_tune_round(self, name, week_members, tensors=None):
+        """Trainers 1 and 2 hold tonight's soup; the weekly soup is ``week_members``; then hotkey
+        6 commits ``tensors``, by default a tune of trainer 1's body (ZIL-206: the weekly soup is
+        the mining base)."""
+        BODIES[name] = strengths(1, 1, 0.5, 0, 0) if tensors is None else tensors
+        self.addCleanup(BODIES.pop, name, None)
+        r = Round(self.tmp / name)
+        r.commits = {1: ("t1", 100), 2: ("t2", 101)}
+        house = [{"name": "weak", "repo": "open/weak", "revision": REVISION, "body_sha256": None}]
+        config = r.config(house=house)
+        first = r.run(config=config)
+        self.assertEqual(set(self.by_body(first)), {r.sha["t1"], r.sha["t2"]})
+        if week_members:
+            week = {"week_id": "2026-w45", "round_id": "d3-mini-2026-11-03", "members": [
+                {"hotkey": HOTKEYS[1], "body_sha256": r.sha[m], "rate": 1.0, "contribution": 2.0,
+                 "seat_weight": 0.16} for m in week_members
+            ]}  # fmt: skip
+            (r.state / "weeks").mkdir()
+            (r.state / "weeks" / "week.json").write_text(json.dumps(week))
+        r.commits[6] = (name, 150)
+        record = r.run(round_id="d3-mini-2026-11-04", config=config, listed=lambda *a: {})
+        return r, record
+
+    def test_a_tune_of_a_body_only_the_weekly_soup_holds_is_refused_without_the_weekly_soup(self):
+        r, record = self.weekly_tune_round("weektune0", ())
+        self.assertIn("explained by earlier", record["refused"]["6"])
+
+    def test_a_fine_tune_of_the_weekly_soup_is_admitted_and_credited_against_it(self):
+        r, record = self.weekly_tune_round("weektune", ("t1",))
+        sha = r.sha["weektune"]
+        self.assertNotIn("6", record["refused"])
+        self.assertIn(sha, record["new"])
+        self.assertEqual(record["rates"][sha], 1.0)
+        state = json.loads((r.state / "pool.json").read_text())
+        self.assertEqual(state["bodies"][sha]["admitted_week"], [r.sha["t1"]])
+        self.assertIn(r.sha["t1"], record["fine_tunes"][sha])
+
+    def test_a_weekly_soup_equal_to_tonights_adds_no_second_base(self):
+        tune = strengths(0.5, 0.5, 0.8125, 0.375, 0.5)  # a tune of tonight's soup
+        r, record = self.weekly_tune_round("weeksame", ("t1", "t2"), tune)
+        self.assertIn(r.sha["weeksame"], record["new"])
+        state = json.loads((r.state / "pool.json").read_text())
+        self.assertNotIn("admitted_week", state["bodies"][r.sha["weeksame"]])
 
     def test_a_near_pure_soup_tweak_is_paid_at_the_scout_rate(self):
         r, record = self.seated_round("souptweak", strengths(0.5, 0.5, 0.5625, 0.4375, 0.5))
