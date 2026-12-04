@@ -881,6 +881,33 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(len(hub.commits), 1)
         self.assertTrue((state / "weeks" / "2026-w48" / "published.json").exists())
 
+    def test_the_upload_runs_although_the_validator_is_in_hugging_face_offline_mode(self):
+        """The validator service sets HF_HUB_OFFLINE so it never downloads models; the hub then
+        refuses every request, uploads included (live 3 Dec 2026: "OfflineModeIsEnabled")."""
+        from huggingface_hub import constants
+
+        state = self.judged(token="hf_weekly")
+        offline = []
+
+        class Hub(FakeHub):
+            def create_commit(self, *args, **kwargs):
+                offline.append(constants.is_offline_mode())
+                return super().create_commit(*args, **kwargs)
+
+            def create_tag(self, *args, **kwargs):
+                offline.append(constants.is_offline_mode())
+                return super().create_tag(*args, **kwargs)
+
+        request = {"publish": "zils-ai/z3-mini-weekly"}
+        with (
+            mock.patch.object(constants, "HF_HUB_OFFLINE", True),
+            mock.patch("huggingface_hub.HfApi", lambda **kwargs: Hub()),
+        ):
+            soup_week._publish(request, state, state / "weeks", self.record)
+            self.assertTrue(constants.is_offline_mode())  # model loading stays offline after
+        self.assertEqual(offline, [False, False])
+        self.assertTrue((state / "weeks" / "2026-w48" / "published.json").exists())
+
     def test_without_the_token_file_nothing_is_uploaded_and_the_week_stays_unpublished(self):
         state = self.judged()
         request = {"publish": "zils-ai/z3-mini-weekly"}

@@ -694,12 +694,18 @@ def _publish(request, state_dir, root, record):
     if not repo or not unpublished(root, record):
         return
     try:
-        from huggingface_hub import HfApi
+        from huggingface_hub import HfApi, constants
 
         directory = Path(state_dir).parent.parent.parent  # <validator>/base-pools/<pool>/soup
         token = (directory / PUBLISH_TOKEN).read_text().strip()
         bodies = json.loads((Path(state_dir) / "pool.json").read_text())["bodies"]
-        result = publish(record, root, repo, bodies=bodies, api=HfApi(token=token))
+        # The validator runs with HF_HUB_OFFLINE so it never downloads models; the hub then refuses
+        # every request, so offline mode is lifted for the upload only.
+        offline, constants.HF_HUB_OFFLINE = constants.HF_HUB_OFFLINE, False
+        try:
+            result = publish(record, root, repo, bodies=bodies, api=HfApi(token=token))
+        finally:
+            constants.HF_HUB_OFFLINE = offline
         print(
             f"soup week {record['week_id']}: published {repo} at {result['revision']}", flush=True
         )
