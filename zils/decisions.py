@@ -110,13 +110,22 @@ def _description(value, nullable=False):
     return isinstance(value, (str, dict, list)) or (nullable and value is None)
 
 
+def _positive_number(value):
+    """A positive finite JSON number as a float, or None (huge ints do not fit a float)."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
 def _validate_options(options):
     if not isinstance(options, dict) or set(options) - {"deadline_ms", "return_meta", "max_tokens"}:
         raise invalid(["body", "options"])
-    if "deadline_ms" in options:
-        deadline = options["deadline_ms"]
-        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
-            raise invalid(["body", "options", "deadline_ms"])
+    if "deadline_ms" in options and _positive_number(options["deadline_ms"]) is None:
+        raise invalid(["body", "options", "deadline_ms"])
     if "return_meta" in options and type(options["return_meta"]) is not bool:
         raise invalid(["body", "options", "return_meta"])
     if "max_tokens" in options and (
@@ -128,7 +137,8 @@ def _validate_options(options):
 def _apply_roles(state, roles):
     """Order dict state keys by semantic vllm-sr/5.0 roles (user, context, answer, other)."""
     if not isinstance(roles, dict) or any(
-        not isinstance(k, str) or not k or v not in ROLE_ORDER for k, v in roles.items()
+        not isinstance(k, str) or not k or not isinstance(v, str) or v not in ROLE_ORDER
+        for k, v in roles.items()
     ):
         raise invalid(["body", "roles"])
     if not isinstance(state, dict) or not roles:
@@ -155,10 +165,7 @@ def request_deadline_ms(body):
     """Positive deadline_ms from vllm-sr/5.0 options, or None."""
     if not isinstance(body, dict) or not isinstance(body.get("options"), dict):
         return None
-    deadline = body["options"].get("deadline_ms")
-    if type(deadline) in (int, float) and math.isfinite(deadline) and deadline > 0:
-        return float(deadline)
-    return None
+    return _positive_number(body["options"].get("deadline_ms"))
 
 
 def validate_request(body):

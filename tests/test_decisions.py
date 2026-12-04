@@ -209,6 +209,7 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(list(clean["state"]), ["request", "context", "answer", "extra"])
         self.assertEqual(d.full_input_questions(raw), frozenset({"answer_check"}))
         self.assertEqual(d.request_deadline_ms(raw), 59999.0)
+        self.assertIsNone(d.request_deadline_ms({"options": {"deadline_ms": 10**400}}))
         self.assertEqual(set(clean["questions"]["answer_check"]), {"type", "instructions"})
         response = d.make_response(
             "release-1",
@@ -252,13 +253,14 @@ class DecisionTest(unittest.TestCase):
             body = {"model": "m", "state": "s", "questions": {"q": bad_q}}
             with self.subTest(bad_q=bad_q), self.assertRaises(d.DecisionError):
                 d.validate_request(body)
-        for bad_roles in ({"a": "unknown"}, {"": "user"}, ["user"]):
+        for bad_roles in ({"a": "unknown"}, {"": "user"}, ["user"], {"a": ["user"]}, {"a": {}}):
             body = {**request(), "roles": bad_roles}
             with self.subTest(bad_roles=bad_roles), self.assertRaises(d.DecisionError):
                 d.validate_request(body)
         for bad_opts in (
             {"deadline_ms": 0},
             {"deadline_ms": True},
+            {"deadline_ms": 10**400},
             {"unknown": 1},
             {"max_tokens": 0},
             {"return_meta": 1},
@@ -302,6 +304,14 @@ class DecisionTest(unittest.TestCase):
             d.validate_batch_request(bad)
         self.assertEqual(err.exception.status, 422)
         self.assertEqual(err.exception.state, "broken")
+        bad["requests"]["broken"] = {
+            "state": {"k": "v"},
+            "roles": {"k": ["user"]},
+            "questions": {"q": {"type": "noul"}},
+        }
+        with self.assertRaises(d.DecisionError) as err:
+            d.validate_batch_request(bad)
+        self.assertEqual(err.exception.field, ["body", "requests", "broken", "roles"])
         # Empty, unknown top-level key, or too many items refused.
         for invalid_batch in (
             {"model": "m", "requests": {}},
