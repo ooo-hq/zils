@@ -1076,7 +1076,8 @@ def setup_profiles():
     data = Path(zils.__file__).with_name("data") / "base-pools-launch.json"
     pools = json.loads(data.read_text())["pools"]
     order = list(pools)
-    found = [(models.pool_id(m), m) for m in models.d3_family()]
+    # Weekly soup profiles are customer bases for the "latest" channel, not tiers to mine.
+    found = [(models.pool_id(m), m) for m in models.d3_family() if m not in models.WEEKLY_MINI]
     found = sorted((order.index(pool), pool, m) for pool, m in found if pool in pools)
     profiles = [(m, f"{pool:<9} {m}") for _, pool, m in found]
     closed = {m for _, pool, m in found if "opens_block" in pools[pool]}
