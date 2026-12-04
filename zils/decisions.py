@@ -5,15 +5,43 @@ import math
 
 MAX_BODY = 1024 * 1024
 MAX_DEPTH = 32
+MAX_BATCH_REQUESTS = 64
+ROLES = ("user", "context", "answer")
+ROLE_ORDER = {role: index for index, role in enumerate(ROLES)}
+# vllm-sr/5.0 question fields whose semantics Zils does not execute; refuse rather than drop.
+UNSUPPORTED_QUESTION_FIELDS = (
+    "head",
+    "decision_adapter",
+    "over",
+    "threshold",
+    "at",
+    "rate",
+)
 
 
 class DecisionError(Exception):
-    def __init__(self, status, code, message, field=None, retry_after=None):
+    def __init__(
+        self,
+        status,
+        code,
+        message,
+        field=None,
+        retry_after=None,
+        *,
+        question=None,
+        state=None,
+        reason=None,
+        limit=None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
         self.field = field
         self.retry_after = retry_after
+        self.question = question
+        self.state = state
+        self.reason = reason
+        self.limit = limit
 
 
 def invalid(field=None):
@@ -82,6 +110,57 @@ def _description(value, nullable=False):
     return isinstance(value, (str, dict, list)) or (nullable and value is None)
 
 
+def _validate_options(options):
+    if not isinstance(options, dict) or set(options) - {"deadline_ms", "return_meta", "max_tokens"}:
+        raise invalid(["body", "options"])
+    if "deadline_ms" in options:
+        deadline = options["deadline_ms"]
+        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+            raise invalid(["body", "options", "deadline_ms"])
+    if "return_meta" in options and type(options["return_meta"]) is not bool:
+        raise invalid(["body", "options", "return_meta"])
+    if "max_tokens" in options and (
+        type(options["max_tokens"]) is not int or options["max_tokens"] < 1
+    ):
+        raise invalid(["body", "options", "max_tokens"])
+
+
+def _apply_roles(state, roles):
+    """Order dict state keys by semantic vllm-sr/5.0 roles (user, context, answer, other)."""
+    if not isinstance(roles, dict) or any(
+        not isinstance(k, str) or not k or v not in ROLE_ORDER for k, v in roles.items()
+    ):
+        raise invalid(["body", "roles"])
+    if not isinstance(state, dict) or not roles:
+        return state
+    ordered = sorted(
+        enumerate(state),
+        key=lambda pair: (ROLE_ORDER.get(roles.get(pair[1]), len(ROLE_ORDER)), pair[0]),
+    )
+    return {key: state[key] for _, key in ordered}
+
+
+def full_input_questions(body):
+    """Question ids requesting vllm-sr/5.0 full-input coverage proof."""
+    if not isinstance(body, dict) or not isinstance(body.get("questions"), dict):
+        return frozenset()
+    return frozenset(
+        qid
+        for qid, q in body["questions"].items()
+        if isinstance(q, dict) and q.get("require_full_input") is True
+    )
+
+
+def request_deadline_ms(body):
+    """Positive deadline_ms from vllm-sr/5.0 options, or None."""
+    if not isinstance(body, dict) or not isinstance(body.get("options"), dict):
+        return None
+    deadline = body["options"].get("deadline_ms")
+    if type(deadline) in (int, float) and math.isfinite(deadline) and deadline > 0:
+        return float(deadline)
+    return None
+
+
 def validate_request(body):
     """The request with unknown keys dropped, as TypeSafe does; raises DecisionError."""
     _tree(body)
@@ -93,6 +172,9 @@ def validate_request(body):
         raise invalid(["body", "state"])
     if not isinstance(body["model"], str) or not 1 <= len(body["model"]) <= 128:
         raise invalid(["body", "model"])
+    if "options" in body:
+        _validate_options(body["options"])
+    state = _apply_roles(body["state"], body["roles"]) if "roles" in body else body["state"]
     questions = body["questions"]
     if not isinstance(questions, dict) or not questions:
         raise invalid(["body", "questions"])
@@ -100,6 +182,16 @@ def validate_request(body):
         loc = ["body", "questions", qid]
         if not qid or not isinstance(q, dict):
             raise invalid(loc)
+        for bad_key in UNSUPPORTED_QUESTION_FIELDS:
+            if bad_key in q:
+                raise invalid([*loc, bad_key])
+        if "require_full_input" in q and type(q["require_full_input"]) is not bool:
+            raise invalid([*loc, "require_full_input"])
+        if "preset" in q and (not isinstance(q["preset"], str) or not q["preset"]):
+            raise invalid([*loc, "preset"])
+        if "overflow" in q:
+            if q["overflow"] != "truncate" or q.get("require_full_input") is True:
+                raise invalid([*loc, "overflow"])
         if not _description(q.get("instructions"), nullable=True):
             raise invalid([*loc, "instructions"])
         kind, criteria = q.get("type"), q.get("criteria")
@@ -134,10 +226,66 @@ def validate_request(body):
         raise DecisionError(413, "body_too_large", "Request exceeds the body limit.")
     keep = ("type", "instructions", "criteria")
     return {
-        "state": body["state"],
+        "state": state,
         "model": body["model"],
         "questions": {qid: {k: q[k] for k in keep if k in q} for qid, q in questions.items()},
     }
+
+
+def validate_batch_request(body):
+    """Validate a vllm-sr/5.0 POST /v1/systemone/batch body; raises DecisionError."""
+    _tree(body)
+    if (
+        not isinstance(body, dict)
+        or not {"model", "requests"} <= set(body)
+        or set(body) - {"model", "requests", "options"}
+    ):
+        raise invalid(["body"])
+    model = body["model"]
+    if not isinstance(model, str) or not 1 <= len(model) <= 128:
+        raise invalid(["body", "model"])
+    if "options" in body:
+        _validate_options(body["options"])
+    requests = body["requests"]
+    if not isinstance(requests, dict) or not 1 <= len(requests) <= MAX_BATCH_REQUESTS:
+        raise invalid(["body", "requests"])
+    try:
+        size = len(json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (ValueError, RecursionError):
+        raise invalid() from None
+    if size > MAX_BODY:
+        raise DecisionError(413, "body_too_large", "Request exceeds the body limit.")
+    validated = {}
+    for name, item in requests.items():
+        if not name or not isinstance(item, dict) or "options" in item:
+            raise DecisionError(
+                422,
+                "invalid_request",
+                "Request field is missing or unsupported.",
+                ["body", "requests", name],
+                state=name or None,
+            )
+        item_body = {**item, "model": item["model"] if "model" in item else model}
+        try:
+            validated[name] = validate_request(item_body)
+        except DecisionError as error:
+            field = (
+                ["body", "requests", name, *error.field[1:]]
+                if error.field and error.field[0] == "body"
+                else ["body", "requests", name]
+            )
+            raise DecisionError(
+                error.status,
+                error.code,
+                str(error),
+                field,
+                error.retry_after,
+                question=error.question,
+                state=name,
+                reason=error.reason,
+                limit=error.limit,
+            ) from None
+    return {"model": model, "requests": validated}
 
 
 def fixed_predictions(body):
@@ -168,10 +316,11 @@ def option_descriptions(question):
     return {str(i): render(value) for i, value in enumerate(criteria)}
 
 
-def make_response(release_id, body, predictions):
+def make_response(release_id, body, predictions, *, full_input=()):
     bad = DecisionError(502, "invalid_model_response", "Model returned an invalid result.")
     if not isinstance(predictions, dict) or set(predictions) != set(body["questions"]):
         raise bad
+    full_input = set(full_input)
     answers, tokens = {}, 0
     for qid, question in body["questions"].items():
         row = predictions[qid]
@@ -215,6 +364,8 @@ def make_response(release_id, body, predictions):
                 uniform = sum(abs(i - (n - 1) / 2) for i in range(n)) / n
                 confidence = 1.0 if n == 1 else 1 - spread / uniform
             answer["confidence"] = max(0.0, min(1.0, confidence))
+        if qid in full_input:
+            answer["input_coverage"] = "complete"
         answers[qid] = answer
         tokens += count
     return {

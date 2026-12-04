@@ -181,6 +181,146 @@ class DecisionTest(unittest.TestCase):
             with self.subTest(criteria=criteria), self.assertRaises(d.DecisionError):
                 d.validate_request(bad)
 
+    def test_vllmsr50_roles_options_and_full_input_coverage(self):
+        d = self.module()
+        raw = {
+            "model": "zils-shared",
+            "state": {
+                "extra": "note",
+                "answer": "Canberra.",
+                "context": "Geography quiz",
+                "request": "Capital of Australia?",
+            },
+            "roles": {"answer": "answer", "context": "context", "request": "user"},
+            "options": {"deadline_ms": 59999, "return_meta": False},
+            "questions": {
+                "answer_check": {
+                    "type": "noul",
+                    "instructions": "Is the answer correct?",
+                    "require_full_input": True,
+                    "preset": "answer_check",
+                },
+                "plain": {"type": "noul", "instructions": "Is it short?"},
+            },
+        }
+        original_keys = list(raw["state"])
+        clean = d.validate_request(raw)
+        self.assertEqual(list(raw["state"]), original_keys)  # caller state untouched
+        self.assertEqual(list(clean["state"]), ["request", "context", "answer", "extra"])
+        self.assertEqual(d.full_input_questions(raw), frozenset({"answer_check"}))
+        self.assertEqual(d.request_deadline_ms(raw), 59999.0)
+        self.assertEqual(set(clean["questions"]["answer_check"]), {"type", "instructions"})
+        response = d.make_response(
+            "release-1",
+            clean,
+            {
+                "answer_check": {"probabilities": {"true": 0.9, "false": 0.1}, "input_tokens": 12},
+                "plain": {"probabilities": {"true": 0.8, "false": 0.2}, "input_tokens": 10},
+            },
+            full_input=d.full_input_questions(raw),
+        )
+        self.assertEqual(
+            response["answers"]["answer_check"],
+            {"type": "noul", "noul": 0.9, "input_coverage": "complete"},
+        )
+        self.assertEqual(response["answers"]["plain"], {"type": "noul", "noul": 0.8})
+
+    def test_vllmsr50_refusals(self):
+        d = self.module()
+        for bad_field in d.UNSUPPORTED_QUESTION_FIELDS:
+            body = request()
+            body["questions"]["n"][bad_field] = "x"
+            with self.subTest(bad_field=bad_field), self.assertRaises(d.DecisionError) as err:
+                d.validate_request(body)
+            self.assertEqual(err.exception.status, 422)
+            self.assertEqual(err.exception.field, ["body", "questions", "n", bad_field])
+        for bad_type in ("span", "set", "track"):
+            body = request()
+            body["questions"]["n"]["type"] = bad_type
+            with self.subTest(bad_type=bad_type), self.assertRaises(d.DecisionError):
+                d.validate_request(body)
+        # overflow: truncate allowed alone; window or truncate+require_full_input refused
+        ok = request()
+        ok["questions"]["n"]["overflow"] = "truncate"
+        d.validate_request(ok)
+        for bad_q in (
+            {"type": "noul", "overflow": "window"},
+            {"type": "noul", "overflow": "truncate", "require_full_input": True},
+            {"type": "noul", "require_full_input": "yes"},
+            {"type": "noul", "preset": ""},
+        ):
+            body = {"model": "m", "state": "s", "questions": {"q": bad_q}}
+            with self.subTest(bad_q=bad_q), self.assertRaises(d.DecisionError):
+                d.validate_request(body)
+        for bad_roles in ({"a": "unknown"}, {"": "user"}, ["user"]):
+            body = {**request(), "roles": bad_roles}
+            with self.subTest(bad_roles=bad_roles), self.assertRaises(d.DecisionError):
+                d.validate_request(body)
+        for bad_opts in (
+            {"deadline_ms": 0},
+            {"deadline_ms": True},
+            {"unknown": 1},
+            {"max_tokens": 0},
+            {"return_meta": 1},
+        ):
+            body = {**request(), "options": bad_opts}
+            with self.subTest(bad_opts=bad_opts), self.assertRaises(d.DecisionError):
+                d.validate_request(body)
+
+    def test_vllmsr50_batch_validation(self):
+        d = self.module()
+        batch = {
+            "model": "zils-shared",
+            "options": {"deadline_ms": 5000},
+            "requests": {
+                "first": {
+                    "state": {"answer": "no", "request": "hi"},
+                    "roles": {"answer": "answer", "request": "user"},
+                    "questions": {"q": {"type": "noul", "require_full_input": True}},
+                },
+                "second": {
+                    "model": "custom-r1",
+                    "state": "hello",
+                    "questions": {"q": {"type": "noul"}},
+                },
+            },
+        }
+        clean = d.validate_batch_request(batch)
+        self.assertEqual(clean["model"], "zils-shared")
+        self.assertEqual(clean["requests"]["first"]["model"], "zils-shared")
+        self.assertEqual(list(clean["requests"]["first"]["state"]), ["request", "answer"])
+        self.assertEqual(clean["requests"]["second"]["model"], "custom-r1")
+        # Bad item names the failing state.
+        bad = {
+            "model": "zils-shared",
+            "requests": {
+                "ok": {"state": "hi", "questions": {"q": {"type": "noul"}}},
+                "broken": {"state": "hi", "questions": {"q": {"type": "span"}}},
+            },
+        }
+        with self.assertRaises(d.DecisionError) as err:
+            d.validate_batch_request(bad)
+        self.assertEqual(err.exception.status, 422)
+        self.assertEqual(err.exception.state, "broken")
+        # Empty, unknown top-level key, or too many items refused.
+        for invalid_batch in (
+            {"model": "m", "requests": {}},
+            {
+                "model": "m",
+                "requests": {"a": {"state": "s", "questions": {"q": {"type": "noul"}}}},
+                "extra": 1,
+            },
+            {
+                "model": "m",
+                "requests": {
+                    str(i): {"state": "s", "questions": {"q": {"type": "noul"}}}
+                    for i in range(d.MAX_BATCH_REQUESTS + 1)
+                },
+            },
+        ):
+            with self.assertRaises(d.DecisionError):
+                d.validate_batch_request(invalid_batch)
+
 
 if __name__ == "__main__":
     unittest.main()
