@@ -260,7 +260,7 @@ class ModelTest(unittest.TestCase):
         with promoted_profile() as promoted:
             self.assertEqual(
                 tuple(m for m in models.d3_family() if models.pool_id(m) == "d3-mini"),
-                (d3, promoted),
+                (d3, *models.WEEKLY_MINI, promoted),
             )
             self.assertIn(promoted, models.TEXT_ADAPTER_MODELS)
             self.assertEqual(

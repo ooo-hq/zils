@@ -109,6 +109,28 @@ for _pool, _model in D3_POOL_MODELS.items():
     RUNTIME_PYTHON_ENV[_model] = "ZILS_D3_RUNTIME_PYTHON"
     CANDIDATE_BASE_ENV[_model] = "ZILS_" + _pool.upper().replace("-", "_") + "_CANDIDATE_BASE"
     PINS_FILES[_model] = _pins_file
+# Weekly z3-mini soups for the "latest" customer channel (stable stays on D3). Each is a hand-picked
+# week the validator published to zils-ai/z3-mini-weekly: stock code and graph, the soup's weights.
+# The pins drop the vendor manifest, server and requirements, which the week does not ship and
+# nothing loads from a promoted base (d3.vendor takes code from the pool root).
+WEEKLY_MINI = {"d3-mini-4.5b-2026w49": ("2026-w49", "d3-mini-2026w49-pins.json")}
+for _model, (_week, _pins_file) in WEEKLY_MINI.items():
+    _pins = json.loads(Path(__file__).with_name(_pins_file).read_text())
+    SPECS[_model] = {
+        **SPECS[D3],
+        "id": _model,
+        "name": f"z3-mini weekly soup {_week}",
+        "base": "zils-ai/z3-mini-weekly",
+        "base_revision": _pins["revision"],
+        "parent": {"id": D3, "base_revision": SPECS[D3]["base_revision"]},
+    }
+    TEXT_ADAPTER_MODELS = (*TEXT_ADAPTER_MODELS, _model)
+    TEXT_RUNTIME_MODULES[_model] = ".d3"
+    RUNTIME_PYTHON_ENV[_model] = RUNTIME_PYTHON_ENV[D3]
+    CANDIDATE_BASE_ENV[_model] = (
+        "ZILS_" + _model.upper().replace("-", "_").replace(".", "_") + "_CANDIDATE_BASE"
+    )
+    PINS_FILES[_model] = _pins_file
 KEV_FILES = ("adapter_config.json", "adapter_model.safetensors", "head.pt")
 TEXT_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "model.json")
 D3_CONTRACT_FILES = (
