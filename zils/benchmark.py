@@ -358,7 +358,8 @@ def validate_splits(splits):
 
 
 def read_jsonl(path):
-    return [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    # Records end at "\n" only; str.splitlines() would also break on U+2028 and others inside strings.
+    return [json.loads(line) for line in Path(path).read_text().split("\n") if line.strip()]
 
 
 def write_private(path, text):
