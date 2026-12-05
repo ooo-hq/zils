@@ -54,6 +54,18 @@ class BenchmarkTest(unittest.TestCase):
         ]:
             self.assertEqual(b.severity_answer(value, 10, 20, override), expected)
 
+    def test_read_jsonl_splits_records_on_newlines_only(self):
+        # json.dumps(ensure_ascii=False) writes these raw inside strings; they are not record breaks.
+        b = self.module()
+        texts = ["a b", "c d", "e\x85f", "g\x0bh", "i\x0cj", "k\x1cl", "m\x1dn", "o\x1ep"]
+        rows = [{"id": str(i), "text": text} for i, text in enumerate(texts)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "train.jsonl"
+            path.write_bytes(
+                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode()
+            )
+            self.assertEqual(b.read_jsonl(path), rows)
+
     def test_frozen_splits_reject_leaks_and_changes(self):
         b = self.module()
         with tempfile.TemporaryDirectory() as tmp:
