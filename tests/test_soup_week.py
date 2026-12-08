@@ -280,6 +280,47 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(str(soup_week.soup_folder("/w", record)), "/w/2026-w48/soup")
 
 
+class PruneTest(unittest.TestCase):
+    """Old weeks' soup files go once a later week is recorded: only the current weekly soup's
+    folder is ever read again, and each published week stays on the hub under its tag."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for week in ("2026-w48", "2026-w49", "2026-w50"):
+            (self.root / week).mkdir()
+            (self.root / week / "record.json").write_text("{}")
+        for week in ("2026-w48", "2026-w49"):
+            (self.root / week / "soup").mkdir()
+            (self.root / week / "soup" / "model.safetensors").write_text("w")
+        (self.root / "tmp" / "keep-2026-w51").mkdir(parents=True)
+        (self.root / "cache").mkdir()
+
+    def test_only_the_current_soups_folder_is_kept(self):
+        record = {"week_id": "2026-w50", "kept_from": "2026-w49", "members": [{"body": "a"}]}
+        removed = soup_week.prune(self.root, record)
+        self.assertEqual(removed, ["2026-w48"])
+        self.assertFalse((self.root / "2026-w48" / "soup").exists())
+        self.assertTrue((self.root / "2026-w49" / "soup" / "model.safetensors").exists())
+        # records, the answer cache and a soup being saved are never touched
+        self.assertTrue((self.root / "2026-w48" / "record.json").exists())
+        self.assertTrue((self.root / "tmp" / "keep-2026-w51").exists())
+        self.assertTrue((self.root / "cache").exists())
+
+    def test_a_new_soup_keeps_its_own_week_and_drops_the_rest(self):
+        (self.root / "2026-w50" / "soup").mkdir()
+        record = {"week_id": "2026-w50", "members": [{"body": "a"}]}
+        self.assertEqual(soup_week.prune(self.root, record), ["2026-w48", "2026-w49"])
+        self.assertTrue((self.root / "2026-w50" / "soup").exists())
+
+    def test_nothing_goes_when_the_week_has_no_soup_or_its_folder_is_missing(self):
+        self.assertEqual(soup_week.prune(self.root, {"week_id": "2026-w50", "members": []}), [])
+        record = {"week_id": "2026-w51", "members": [{"body": "a"}]}  # w51/soup not saved
+        self.assertEqual(soup_week.prune(self.root, record), [])
+        self.assertTrue((self.root / "2026-w48" / "soup").exists())
+
+
 class FakeCache:
     def __init__(self):
         self.rows = {}
