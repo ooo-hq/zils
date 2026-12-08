@@ -352,8 +352,11 @@ this way instead of the seats and crown above:
   `main` is the latest week. A kept soup is uploaded again under the new week. The
   repo holds the weights, a model card and `zils-week.json`: the pool, week, round,
   soup hash, fitted temperature and each member's body hash, hotkey, repo and
-  revision (no sealed-set scores). The mini and lite weekly soups are published to
-  `zils-ai/z3-mini-weekly` and `zils-ai/z3-lite-weekly`. Train from the latest one:
+  revision (no sealed-set scores). Once a later week is recorded, the validator
+  deletes the files of older weekly soups and keeps only the current one; each
+  published week stays on the hub under its tag. The weekly soups are published to
+  `zils-ai/z3-lite-weekly`, `zils-ai/z3-mini-weekly`, `zils-ai/z3-flash-weekly` and
+  `zils-ai/z3-weekly` (z3), for the pools that have a weekly judge. Train from the latest one:
   a fine-tune of the current weekly soup is treated as a fine-tune of an allowed
   base, like one of tonight's soup.
 

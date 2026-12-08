@@ -40,7 +40,12 @@ MAX_WEEK_DAYS = 14  # a week's seats are paid this long after its round; then th
 # else reads it, so body and model downloads never carry it, and installing it needs no restart.
 PUBLISH_TOKEN = "hf-publish-token"
 WEEK_FILE = "zils-week.json"  # the published week's public facts, beside its weights (ZIL-206)
-WEEKLY_REPOS = {"d3-mini": "zils-ai/z3-mini-weekly", "d3-lite": "zils-ai/z3-lite-weekly"}
+WEEKLY_REPOS = {
+    "d3-mini": "zils-ai/z3-mini-weekly",
+    "d3-lite": "zils-ai/z3-lite-weekly",
+    "d3-flash": "zils-ai/z3-flash-weekly",
+    "d3": "zils-ai/z3-weekly",
+}
 TIERS = {"d3-lite": "z3-lite", "d3-mini": "z3-mini", "d3-flash": "z3-flash", "d3": "z3"}
 
 
@@ -217,6 +222,22 @@ def soup_folder(root, record):
     if not record["members"]:
         return None
     return Path(root) / record.get("kept_from", record["week_id"]) / "soup"
+
+
+def prune(root, record):
+    """Delete the soup files of every week but the current weekly soup's (``soup_folder`` of
+    ``record``, the week just recorded); returns the weeks whose files went. Only that folder is
+    read again, and a published week stays on the hub under its tag. Records, the answer cache and
+    a soup being saved stay. Nothing goes when the week has no soup or its folder is missing."""
+    folder = soup_folder(root, record)
+    if folder is None or not folder.is_dir():
+        return []
+    removed = []
+    for path in sorted(Path(root).glob("*/soup")):
+        if path.is_dir() and path != folder and path.parent.name != "tmp":
+            shutil.rmtree(path)
+            removed.append(path.parent.name)
+    return removed
 
 
 RELEASE = "release"  # the pool's served model as a judge "member": its score is the stock score
@@ -504,6 +525,13 @@ def run(path, stop=None):
         except Exception as error:  # noqa: BLE001
             print(f"soup week {week_id}: no report ({error!r})", flush=True)
     _publish(request, state_dir, root, record)
+    try:  # disk only: it never holds up the week
+        if removed := prune(root, record):
+            print(
+                f"soup week {week_id}: removed the soup files of {', '.join(removed)}", flush=True
+            )
+    except OSError as error:
+        print(f"soup week {week_id}: old soups not removed ({error!r})", flush=True)
     seated = sum(1 for m in record["members"] if m["seat_weight"] > 0)
     print(
         f"soup week {week_id}: {'passed' if record['passed'] else 'kept the current soup'}, "

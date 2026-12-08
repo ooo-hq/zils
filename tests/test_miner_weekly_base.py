@@ -78,7 +78,7 @@ class WeeklyBaseTest(unittest.TestCase):
 
     def test_a_pool_without_a_weekly_repo_is_refused(self):
         with self.assertRaisesRegex(ValueError, "weekly"):
-            miner.weekly_base("d3", None, "u", download=self.download, fetch_feed=lambda u: {})
+            miner.weekly_base("d3-nope", None, "u", download=self.download, fetch_feed=lambda u: {})
 
     def test_the_command_needs_no_wallet(self):
         with mock.patch.object(
@@ -91,3 +91,16 @@ class WeeklyBaseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklyReposTest(unittest.TestCase):
+    def test_every_pool_has_a_weekly_repo(self):
+        self.assertEqual(
+            soup_week.WEEKLY_REPOS,
+            {
+                "d3-lite": "zils-ai/z3-lite-weekly",
+                "d3-mini": "zils-ai/z3-mini-weekly",
+                "d3-flash": "zils-ai/z3-flash-weekly",
+                "d3": "zils-ai/z3-weekly",
+            },
+        )
