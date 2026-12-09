@@ -32,6 +32,35 @@ class GreedyTest(unittest.TestCase):
         self.assertEqual([t["accepted"] for t in trace], [True, False, True])
         self.assertEqual(trace[0]["score"], 3.5)
 
+    def test_a_trial_stopped_early_is_recorded_and_never_graded_in_full(self):
+        solo = {"a": 3.0, "b": 2.0, "c": 1.0}
+        seen, asked = [], []
+
+        def stop(trial, soup):
+            asked.append((trial, soup))
+            return {"gain": -1.5, "items": 40} if "b" in trial else None
+
+        soup, trace = soup_round.greedy(
+            solo,
+            scripted({("a", "c"): 3.6}, seen),
+            order_key=commit_order("a", "b", "c"),
+            stop=stop,
+        )
+        self.assertEqual(soup, ("a", "c"))
+        self.assertEqual(seen, [("a", "c")])  # the stopped trial is never evaluated
+        self.assertEqual(asked, [(("a", "b"), ("a",)), (("a", "c"), ("a",))])
+        self.assertEqual(
+            trace[0],
+            {
+                "try": ["a", "b"],
+                "score": 1.5,
+                "best_before": 3.0,
+                "accepted": False,
+                "stopped_items": 40,
+            },
+        )
+        self.assertNotIn("stopped_items", trace[1])
+
     def test_owner_constants(self):
         self.assertEqual(soup_round.MARGIN, 0.5)
         self.assertEqual(soup_round.MAX_MEMBERS, 5)

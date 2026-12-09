@@ -7,6 +7,7 @@ per key, so a crashed round resumes where it stopped. Model code loads only in
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -114,10 +115,10 @@ def score(cases, rows, *, scoring="argmax", secret=None):
     return evaluate(cases, rows, scoring=scoring, secret=secret)["score"]
 
 
-def paired(cases, rows_a, rows_b, *, secret, resamples, seed):
+def paired(cases, rows_a, rows_b, *, secret, resamples, seed, over=0.0):
     """b minus a under ``calibrated_brier`` scoring, each model fitted and scored as ``evaluate``
-    does. ``sd``, ``lower_95``/``upper_95`` and ``ahead`` (the share of redraws in which b leads)
-    come from redrawing the scored items within each family and yes/no label, as
+    does. ``sd``, ``lower_95``/``upper_95`` and ``ahead`` (the share of redraws in which b leads
+    by more than ``over``) come from redrawing the scored items within each family and yes/no label, as
     ``base_metrics.paired_improvement`` does; ``without`` is the difference with each family left
     out in turn (a family alone in its category and block is not left out)."""
     held, scored = base_metrics.calibration_split(cases, secret, CALIBRATION_SHARE)
@@ -163,7 +164,7 @@ def paired(cases, rows_a, rows_b, *, secret, resamples, seed):
         "sd": statistics.pstdev(draws),
         "lower_95": draws[int(0.025 * resamples)],
         "upper_95": draws[min(resamples - 1, int(0.975 * resamples))],
-        "ahead": sum(d > 0 for d in draws) / resamples,
+        "ahead": sum(d > over for d in draws) / resamples,
         "without": without,
     }
 
@@ -177,6 +178,28 @@ def screen_score(cases, rows):
 
 def _rank(seed, text):
     return hashlib.sha256(seed + b"\0" + text.encode()).digest()
+
+
+SLICE_FLOOR = 12  # fewest cases a slice takes from a family (from each label of a yes/no family)
+
+
+def first_slice(cases, seed: bytes, fraction, floor=None):
+    """The cases of a seeded first ``fraction`` of every family (of each label of a yes/no family;
+    at least ``floor`` of them, or all there are), in case order. Slices of one seed nest. A choice
+    or score family's part grows until it holds two labels, so the slice can be scored."""
+    floor, groups, labels = SLICE_FLOOR if floor is None else floor, {}, {}
+    for case in cases:
+        label = case["label"] if case["question"]["type"] == "noul" else None
+        groups.setdefault((case["family"], label), []).append(case["id"])
+        labels[case["id"]] = case["label"]
+    chosen = set()
+    for (_, label), ids in groups.items():
+        ids.sort(key=lambda i: _rank(seed, i))
+        size = max(floor, math.ceil(fraction * len(ids) - 1e-9))
+        while label is None and size < len(ids) and len({labels[i] for i in ids[:size]}) < 2:
+            size += 1
+        chosen.update(ids[:size])
+    return [case for case in cases if case["id"] in chosen]
 
 
 def screen_subset(cases, seed: bytes, size=300):
