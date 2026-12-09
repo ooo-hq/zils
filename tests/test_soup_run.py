@@ -911,6 +911,43 @@ class SoupRunTest(unittest.TestCase):
             self.assertEqual(graded, [300])  # the screen items are read from the full-subset rows
         self.assertLessEqual(max(sizes), soup_round.GRADE_CHUNK)
 
+    def test_early_stop_grades_a_hopeless_trial_on_a_slice_and_changes_no_decision(self):
+        # The house and weak bodies only dilute the trainers' soup: both trials are hopeless.
+        size = len(self.r.bank)  # the whole bank, 40 items a family, so a slice can be scored
+        plain = Round(self.tmp / "plain")
+        plain = plain.run(config=plain.config(subset_size=size))
+        self.assertFalse(any("stopped_items" in t for t in plain["trace"]))
+        record = self.r.run(config=self.r.config(subset_size=size, early_stop=True))
+        self.assertEqual(record["members"], plain["members"])
+        self.assertEqual(record["crown"], plain["crown"])
+        self.assertEqual(record["soup_score"], plain["soup_score"])
+        stopped = [t for t in record["trace"] if "stopped_items" in t]
+        self.assertEqual(len(stopped), 2)
+        for row in stopped:
+            self.assertFalse(row["accepted"])
+            self.assertLess(row["stopped_items"], size / 2)
+            self.assertLess(row["score"], row["best_before"])
+        soups = {Path(k).name: v for k, v in self.r.runner.graded.items() if "soup-" in k}
+        self.assertEqual(sorted(soups.values())[:2], sorted(t["stopped_items"] for t in stopped))
+        self.assertEqual(list((self.r.state / "tmp").iterdir()), [])
+
+    def test_a_trial_that_survives_every_slice_is_built_once_and_graded_in_full(self):
+        from zils import soup
+
+        build, built = soup.build, []
+
+        def counting(out, chassis, members, *, model, temperature=1.0):
+            built.append(Path(out).name)
+            return build(out, chassis, members, model=model, temperature=temperature)
+
+        with patch("zils.soup.build", side_effect=counting):
+            size = len(self.r.bank)
+            record = self.r.run(config=self.r.config(subset_size=size, early_stop=True))
+        joined = next(t for t in record["trace"] if t["accepted"])
+        self.assertNotIn("stopped_items", joined)
+        soups = [n for n in built if n.startswith("soup-")]
+        self.assertEqual(len(soups), len(set(soups)))  # no trial soup is built twice
+
     def test_a_crash_mid_body_keeps_its_graded_chunks(self):
         self.r.runner.fail_after = 300 + 250  # the second body dies in its second chunk
         with self.assertRaises(RuntimeError):  # the chassis cannot grade either: a round fault
@@ -2138,6 +2175,15 @@ class SoupPoolWeightsTest(unittest.TestCase):
         with promoted_profile():
             self.assertEqual(model_pools.weights(king_pools(), {}, MEMBERS)[0], {1: 0.25, 2: 0.75})
             self.assertNotIn("type", model_pools.validate(king_pools())["pools"]["d3-mini"])
+
+    def test_early_stop_is_an_optional_boolean_echoed_only_when_set(self):
+        self.assertNotIn("early_stop", model_pools.validate(pools())["pools"]["d3-mini"])
+        for value in (True, False):
+            checked = model_pools.validate(pools(soup_entry(early_stop=value)))
+            self.assertIs(checked["pools"]["d3-mini"]["early_stop"], value)
+        for bad in (1, "yes", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "early_stop"):
+                model_pools.validate(pools(soup_entry(early_stop=bad)))
 
     def test_soup_entry_validation(self):
         checked = model_pools.validate(pools())["pools"]["d3-mini"]

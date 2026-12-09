@@ -128,7 +128,7 @@ optionally `subset_size` (default 3,000), `screen_size` (300),
 (12), `max_download_bytes_per_round` (60 GiB), `failed_claim_backoff_rounds` (3),
 `others_max` (0.3), `house_mix_max` (0.05), `max_decision_age_days` (3),
 `decision_rounds` (3, from 1 to 7), `max_known_public_bytes_per_round` (16 GiB), `max_known_public_seconds_per_round`
-(7,200), `scoring` (`calibrated_brier`) and `sketch_seed`:
+(7,200), `scoring` (`calibrated_brier`), `early_stop` (`false`) and `sketch_seed`:
 
 ```json
 "d3-mini": {
@@ -207,6 +207,21 @@ optionally `subset_size` (default 3,000), `screen_size` (300),
   temperature in a body's own files is never read. The greedy margin,
   the contribution floor and the crown bar are points on whichever scale the
   pool uses.
+- `early_stop` (off by default, `calibrated_brier` pools only) saves grading
+  time on the soups the round tries. Each trial soup is graded on a seeded tenth
+  of every family of the decision items (at least 12 items, and of each label of
+  a yes/no family), then on two, three and five tenths. After each slice the
+  round redraws the slice's items 500 times; if at most 2% of the redraws show
+  the trial gaining the greedy margin over the soup so far, the trial is dropped
+  and recorded as not accepted, with the number of items it was graded on. A
+  trial that passes every slice is graded on all the decision items and judged
+  as without the setting. Replayed on 285 recorded trials from `d3-mini` and
+  `d3-lite` rounds, this skipped 59% to 70% of the trial grading and dropped
+  none of the 8 joins those rounds had accepted. On 14 `d3` trials it dropped
+  one of 7 accepted joins, a join within noise of the margin, so leave it off
+  for a pool with few bodies. The replay counts items, not GPU time: building
+  and loading each trial soup is not saved. Bodies graded alone are never
+  stopped early.
 - `decision_rounds` sets how many rounds' items each seat and crown decision is
   scored on. A body's measured gain moves by about 0.4 to 0.6 points from one
   3,000-item subset to the next, about the greedy margin, so a single
