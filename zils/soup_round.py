@@ -48,13 +48,18 @@ EXPLAINED_MIN = 0.5
 BASE_MIN = 0.1
 
 
-def greedy(solo, evaluate, *, margin=MARGIN, max_members=MAX_MEMBERS, order_key):
+def greedy(solo, evaluate, *, margin=MARGIN, max_members=MAX_MEMBERS, order_key, stop=None):
     """Greedy soup over ``solo`` ({body: solo score}). Returns (members, trace).
 
     Bodies are tried in solo-score order, ties broken by ``order_key(body)`` (earlier commitment first).
     The soup starts as the best body alone, which is not re-evaluated; each next body joins only if the
     soup's score rises by at least ``margin``. Selection stops once the soup has ``max_members``.
     ``members`` is a sorted tuple; each trace row is {"try", "score", "best_before", "accepted"}.
+
+    ``stop(trial, soup)``, when given, may end a trial before it is evaluated: it returns None to
+    let the trial run, or {"gain", "items"}, the trial's gain over the soup so far on the ``items``
+    cases it was graded on. A stopped trial is not accepted; its row carries ``stopped_items`` and
+    its ``score`` is ``best_before`` plus that gain.
     """
     if not solo:
         raise ValueError("greedy soup needs at least one body")
@@ -66,6 +71,13 @@ def greedy(solo, evaluate, *, margin=MARGIN, max_members=MAX_MEMBERS, order_key)
         if len(soup) >= max_members:
             break
         trial = tuple(sorted((*soup, body)))
+        stopped = stop(trial, soup) if stop else None
+        if stopped is not None:
+            trace.append(
+                {"try": list(trial), "score": best + stopped["gain"], "best_before": best,
+                 "accepted": False, "stopped_items": stopped["items"]}
+            )  # fmt: skip
+            continue
         score = evaluate(trial)
         accepted = score - best >= margin - _EPS
         trace.append(
@@ -337,6 +349,13 @@ TRANSPORT_STRIKES = 3  # rounds a claim's download may fail before the claim is 
 # and a re-commit by the holder keeps its first commitment block's place in line.
 CLAIM_HOLD_ROUNDS = 14
 GRADE_CHUNK = 200  # items graded per cache write, so a timed-out round keeps its progress
+# Early stop (a pool's ``early_stop``): a soup greedy tries is graded on growing slices of the
+# decision items and dropped once at most EARLY_STOP_SHARE of the redraws of a slice reach the join
+# margin. Replayed on 285 recorded d3-mini and d3-lite trials this skipped 59% to 70% of the
+# trial grading and stopped none of the 8 accepted joins (docs/model-pools.md).
+EARLY_STOP_SLICES = (0.1, 0.2, 0.3, 0.5)
+EARLY_STOP_SHARE = 0.02
+EARLY_STOP_RESAMPLES = 500
 GRADE_STRIKES = 3  # rounds a body may fail grading (with a healthy chassis) before it is banned
 _GPU_FAULTS = ("cuda", "out of memory", "cublas", "cudnn", "nccl", "device-side", "accelerator")
 _ROUND_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -1520,7 +1539,48 @@ def run(
                 flush=True,
             )
             bar_missing = True
-    members, trace = greedy(solo, evaluate, order_key=order)
+
+    def stop(trial, before):
+        """Grade a trial soup slice by slice in one build (see ``EARLY_STOP_SLICES``). Returns the
+        slice result that stopped it, or None once it is graded in full."""
+        key, ids = soup_key(trial), [c["id"] for c in decision_cases]
+        if len(cache.get(key, ids)) == len(ids):
+            return None  # graded on an earlier attempt: nothing left to save
+        bar = {r["id"]: r for r in soup_rows(before, decision_cases)}
+        verdict = []
+
+        def fill(runner, cases):
+            have = cache.get(key, [c["id"] for c in cases])
+            missing = [c for c in cases if c["id"] not in have]
+            for start in range(0, len(missing), GRADE_CHUNK):
+                soup_grade.grade(key, missing[start : start + GRADE_CHUNK], cache, runner)
+            have = cache.get(key, [c["id"] for c in cases])
+            return [have[c["id"]] for c in cases]
+
+        def staged(runner):
+            for fraction in EARLY_STOP_SLICES:
+                part = soup_grade.first_slice(decision_cases, seed, fraction)
+                if len(part) == len(decision_cases):
+                    break  # families too small to slice: grade in full, as without early stop
+                rows = fill(runner, part)
+                try:
+                    got = soup_grade.paired(
+                        part, [bar[c["id"]] for c in part], rows, secret=secret,
+                        resamples=EARLY_STOP_RESAMPLES, seed=int.from_bytes(seed[:8], "big"),
+                        over=MARGIN - _EPS,
+                    )  # fmt: skip
+                except ValueError:
+                    continue  # a slice too thin to score (one label only in a family)
+                if got["ahead"] <= EARLY_STOP_SHARE:
+                    verdict.append({"gain": got["difference"], "items": len(part)})
+                    return
+            fill(runner, decision_cases)
+
+        built(key, members_of(trial), staged)
+        return verdict[0] if verdict else None
+
+    early = config.get("early_stop", False) and scoring == "calibrated_brier"
+    members, trace = greedy(solo, evaluate, order_key=order, stop=stop if early else None)
     whole = current if len(current) == len(state["members"]) else ()  # never a part of it
     members, kept = keep_current(
         members, current=whole, soup_bar=soup_bar, solo=solo, evaluate=evaluate

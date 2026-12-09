@@ -157,7 +157,9 @@ def validate_soup(entry):
             f"{' and '.join(listed)} from the pool's base_pools entry"
         )
     known_keys = {SOUP_KNOWN_BYTES, SOUP_KNOWN_SECONDS}
-    allowed = SOUP_KEYS | set(SOUP_OPTIONAL) | known_keys | {SOUP_SECRET, "exam", "scoring"}
+    allowed = (
+        SOUP_KEYS | set(SOUP_OPTIONAL) | known_keys | {SOUP_SECRET, "exam", "scoring", "early_stop"}
+    )
     if set(entry) - allowed or SOUP_KEYS - set(entry):
         raise ValueError("soup pool requires " + ", ".join(sorted(SOUP_KEYS)))
     share = entry["share"]
@@ -209,6 +211,8 @@ def validate_soup(entry):
         raise ValueError("soup decision_rounds must be in [1, 7]")
     if not 1 <= sizes["max_decision_age_days"] <= 30:
         raise ValueError("soup max_decision_age_days must be in [1, 30]")
+    if type(entry.get("early_stop", False)) is not bool:
+        raise ValueError("soup early_stop must be true or false")
     exam = soup_current.validate(entry["exam"]) if "exam" in entry else None
     scoring = entry.get("scoring", soup_grade.DEFAULT_SCORING)
     if not isinstance(scoring, str) or scoring not in soup_grade.SCORINGS:
@@ -228,6 +232,7 @@ def validate_soup(entry):
         # Echoed only when set, so a pool without it validates (and hashes) as before; rounds then
         # use soup_grade.DEFAULT_SCORING.
         **({"scoring": scoring} if "scoring" in entry else {}),
+        **({"early_stop": entry["early_stop"]} if "early_stop" in entry else {}),
     }
 
 

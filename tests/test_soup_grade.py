@@ -120,3 +120,60 @@ class ScreenSubsetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FirstSliceTest(unittest.TestCase):
+    def setUp(self):
+        self.cases = exam("noul", labels=["false", "true"] * 100)  # 10 families x 200 cases
+
+    def ids(self, fraction, seed=b"seed", **kwargs):
+        return [c["id"] for c in soup_grade.first_slice(self.cases, seed, fraction, **kwargs)]
+
+    def test_a_slice_takes_the_same_share_of_every_family_and_label(self):
+        chosen = soup_grade.first_slice(self.cases, b"seed", 0.2)
+        self.assertEqual(len(chosen), 400)
+        counts = {}
+        for case in chosen:
+            key = case["family"], case["label"]
+            counts[key] = counts.get(key, 0) + 1
+        self.assertEqual(set(counts.values()), {20})
+        self.assertEqual(len(counts), 20)
+
+    def test_slices_of_one_seed_nest_and_keep_case_order(self):
+        small, large = self.ids(0.1), self.ids(0.3)
+        self.assertLess(set(small), set(large))
+        order = [c["id"] for c in self.cases]
+        self.assertEqual(small, [i for i in order if i in set(small)])
+        self.assertEqual(small, self.ids(0.1))
+        self.assertNotEqual(small, self.ids(0.1, seed=b"other"))
+
+    def test_a_slice_never_takes_fewer_than_the_floor_from_a_label(self):
+        self.assertEqual(len(self.ids(0.01)), 20 * soup_grade.SLICE_FLOOR)
+        self.assertEqual(len(self.ids(0.01, floor=500)), len(self.cases))  # all there is
+
+    def test_a_choice_family_slice_always_holds_two_labels(self):
+        # One label only would leave the family without a baseline to score against.
+        cases = exam("choice", labels=["a"] * 78 + ["b"] * 2)
+        for seed in (b"1", b"2", b"3"):
+            small = soup_grade.first_slice(cases, seed, 0.1)
+            large = {c["id"] for c in soup_grade.first_slice(cases, seed, 0.3)}
+            self.assertLessEqual({c["id"] for c in small}, large)
+            for family in {c["family"] for c in cases}:
+                labels = {c["label"] for c in small if c["family"] == family}
+                self.assertEqual(labels, {"a", "b"}, (seed, family))
+
+
+class PairedOverTest(unittest.TestCase):
+    def test_ahead_counts_redraws_over_the_bar(self):
+        cases = exam("noul", labels=["false", "true"] * 40)
+        worse = predictions(cases, lambda c, i: c["label"] if i % 4 else "true", 0.9)
+        better = predictions(cases, confidence=0.9)
+
+        def ahead(over):
+            got = soup_grade.paired(
+                cases, worse, better, secret=b"s", resamples=50, seed=1, over=over
+            )
+            return got["ahead"]
+
+        self.assertEqual(ahead(0.0), 1.0)
+        self.assertEqual(ahead(1000.0), 0.0)
