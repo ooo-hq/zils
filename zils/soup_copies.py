@@ -278,6 +278,57 @@ def is_copy(
     return None
 
 
+def explaining_bodies(
+    target,
+    explained,
+    soup=None,
+    release=None,
+    *,
+    house=(),
+    public=(),
+    week=None,
+    others_max=0.3,
+    scout_cosine=0.9,
+) -> list:
+    """Subset of keys in `explained` ({name: sketch}) that suffices to explain `target` as a copy
+    (a scout body, or the earlier bodies whose non-negative fit clears `others_max`), or []."""
+    target = np.asarray(target, dtype=np.float64)
+    if not explained or not np.any(target):
+        return []
+    names = list(explained)
+    vectors = [np.asarray(explained[name], dtype=np.float64) for name in names]
+    for listed in public:
+        if cosine(target, listed) >= scout_cosine:
+            for name, vector in zip(names, vectors, strict=True):
+                if cosine(vector, listed) >= scout_cosine:
+                    return [name]
+    allowed = _allowed([*house, *public], soup, release, week)
+    own = 1.0 - explained_share(target, allowed)
+    if own <= 1e-9:
+        return []
+    matrix = np.column_stack([*vectors, *allowed])
+    weights = _nnls(matrix, target)
+    fit = matrix @ weights
+    full_share = min(1.0, max(0.0, float(fit @ fit) / float(target @ target)))
+    if (full_share - (1.0 - own)) / own < others_max:
+        return []
+    # Keep positive-weight bodies, strongest contributors first, stopping once they clear
+    # `others_max` on their own so tiny NNLS noise on unrelated bodies never forces re-checks.
+    positive = [
+        (float(w * (v @ target)), i)
+        for i, (w, v) in enumerate(zip(weights[: len(names)], vectors, strict=True))
+        if w > 0
+    ]
+    positive.sort(reverse=True)
+    chosen = []
+    for _, i in positive:
+        chosen.append(i)
+        beyond = explained_share(target, [*(vectors[j] for j in chosen), *allowed]) - (1.0 - own)
+        if beyond / own >= others_max:
+            break
+    return sorted(names[j] for j in chosen)
+
+
 def _table(rows):
     table = {}
     for row in rows:
