@@ -570,7 +570,7 @@ def _folder_bytes(path, pattern="*"):
 
 def _intake(
     state, snapshot, *, chassis, base, download, copies, folder, limits=None, progress=None,
-    save=lambda progress: None, round_id=None, residual=None, week=(),
+    save=lambda progress: None, round_id=None, residual=None, week=(), recheck=None,
 ):  # fmt: skip
     """Admit new zilsb2 commitments in commitment order. Returns (new, rejected, refused, failed).
 
@@ -657,7 +657,7 @@ def _intake(
             ordered, ahead, state, known, new, rejected, failed, refused, progress, save, limits,
             prior_rejected, prior_failed, prior_backoff, prior_transient, prior_explained, index,
             max_new, max_claims, max_bytes, backoff_rounds, chassis, base, copies, folder,
-            round_id, residual, week,
+            round_id, residual, week, recheck,
         )  # fmt: skip
     finally:
         ahead.close()
@@ -760,7 +760,7 @@ def _intake_claims(
     ordered, ahead, state, known, new, rejected, failed, refused, progress, save, limits,
     prior_rejected, prior_failed, prior_backoff, prior_transient, prior_explained, index,
     max_new, max_claims, max_bytes, backoff_rounds, chassis, base, copies, folder, round_id,
-    residual, week,
+    residual, week, recheck=None,
 ):  # fmt: skip
     from . import bodies
 
@@ -796,6 +796,35 @@ def _intake_claims(
                 f"the hotkey's last claim failed; it backs off until round {last + backoff_rounds + 1}"
             )
             continue
+        earlier = {
+            s: folder(s)
+            for s, info in [*known.items(), *new.items()]
+            if not info["house"] and info["hotkey"] != claim["hotkey"]
+        }
+        active = sorted(s for s in earlier if not {**known, **new}[s].get("pruned"))
+        soup = tuple(s for s in state["members"] if s in known)
+        weekly = week if sorted(week) != sorted(soup) else ()  # never the same base twice
+        if key in prior_explained:
+            if set(prior_explained[key]["earlier"]) <= set(active):
+                # Retried once the claim changes or one of the bodies that explained it leaves the pool.
+                refused[uid] = prior_explained[key]["reason"]
+                continue
+            if recheck is not None:
+                checked = recheck(sha, earlier, soup=soup, week=weekly)
+                reason, by = checked if isinstance(checked, tuple) else (checked, active)
+                if reason == "explained by earlier":
+                    refused[uid] = prior_explained[key]["reason"]
+                    progress["explained"][key] = {
+                        "reason": refused[uid],
+                        "earlier": sorted(by) or active,
+                    }
+                    progress["done"].append(uid)
+                    save(progress)
+                    continue
+        partner = state.get("twins", {}).get(key, {}).get("partner")
+        if partner in known and not known[partner].get("pruned"):
+            refused[uid] = state["twins"][key]["reason"]  # retried once the partner leaves
+            continue
         if len(new) >= max_new:
             refused[uid] = "the round's new-body cap is reached; retried next round"
             continue
@@ -809,20 +838,6 @@ def _intake_claims(
             Path(folder(sha)).parent
         ) < MIN_FREE_DISK_BYTES + limits.get("max_body_bytes", 0):
             refused[uid] = "the validator's free disk is below its floor; retried next round"
-            continue
-        earlier = {
-            s: folder(s)
-            for s, info in [*known.items(), *new.items()]
-            if not info["house"] and info["hotkey"] != claim["hotkey"]
-        }
-        active = sorted(s for s in earlier if not {**known, **new}[s].get("pruned"))
-        if key in prior_explained and set(prior_explained[key]["earlier"]) <= set(active):
-            # Retried once the claim changes or one of the bodies that explained it leaves the pool.
-            refused[uid] = prior_explained[key]["reason"]
-            continue
-        partner = state.get("twins", {}).get(key, {}).get("partner")
-        if partner in known and not known[partner].get("pruned"):
-            refused[uid] = state["twins"][key]["reason"]  # retried once the partner leaves
             continue
         # Checked in a partial folder, so a failed claim never leaves files under the hash's name.
         partial = folder(sha).with_name(f".{sha}.partial")
@@ -838,13 +853,12 @@ def _intake_claims(
                 partial, chassis, hotkey=claim["hotkey"], base=base, sha256=sha,
                 max_bytes=limits.get("max_body_bytes"),
             )  # fmt: skip
-            soup = tuple(s for s in state["members"] if s in known)
-            weekly = week if sorted(week) != sorted(soup) else ()  # never the same base twice
-            reason = (
+            checked = (
                 copies(sha, partial, earlier, soup=soup, week=weekly)
                 if copies is not None
                 else None
             )
+            reason, by = checked if isinstance(checked, tuple) else (checked, active)
             measured = None
             if not reason and residual is not None:
                 measured = residual(sha, partial, soup=soup, week=weekly)
@@ -852,7 +866,10 @@ def _intake_claims(
                 # A judgement on today's pool, not on the weights: never a hash ban.
                 refused[uid] = f"copy: {reason}; retried when the claim changes or one of the "
                 refused[uid] += "explaining bodies leaves the pool"
-                progress["explained"][key] = {"reason": refused[uid], "earlier": active}
+                progress["explained"][key] = {
+                    "reason": refused[uid],
+                    "earlier": sorted(by) or active,
+                }
             elif reason:
                 raise bodies.WeightError(f"copy: {reason}")
             else:
@@ -1198,6 +1215,7 @@ def run(
     known_failures = {}
 
     sketch = None
+    recheck = None
     if base is not None:
         sketches = _Sketches(state_dir / "sketches", base, names, sketch_seed(config, state_dir))
         if state.setdefault("sketch_tag", sketches.tag) != sketches.tag:
@@ -1245,18 +1263,31 @@ def run(
         if copies is None:
 
             def copies(sha, body, earlier, *, soup, week=()):
-                return soup_copies.is_copy(
-                    sketches(sha, body),
+                active = {s: sketch(s) for s in earlier if not known.get(s, {}).get("pruned")}
+                target = sketches(sha, body)
+                kwargs = {
+                    "soup": soup_sketch(soup),
+                    "week": soup_sketch(week),
+                    "release": release(),
+                    "house": [sketch(s) for s in sorted(house)],
+                    "public": [entry["sketch"] for entry in public],
+                    "others_max": config.get("others_max", OTHERS_MAX),
+                }
+                reason = soup_copies.is_copy(
+                    target,
                     [sketch(s) for s in earlier],
-                    soup=soup_sketch(soup),
-                    week=soup_sketch(week),
-                    release=release(),
-                    house=[sketch(s) for s in sorted(house)],
-                    public=[entry["sketch"] for entry in public],
                     # Explained shares count only earlier bodies still in the pool.
-                    explained=[sketch(s) for s in earlier if not known.get(s, {}).get("pruned")],
-                    others_max=config.get("others_max", OTHERS_MAX),
+                    explained=list(active.values()),
+                    **kwargs,
                 )
+                if reason == "explained by earlier":
+                    return reason, soup_copies.explaining_bodies(target, active, **kwargs)
+                return reason
+
+            def recheck(sha, earlier, *, soup, week=()):
+                if not sketches.has(sha):
+                    return None
+                return copies(sha, None, earlier, soup=soup, week=week)
 
         if rates is None:
 
@@ -1309,7 +1340,7 @@ def run(
         new, rejected, refused, failed = _intake(
             state, snapshot, chassis=chassis, base=base, download=download, copies=copies,
             folder=folder, limits=limits, round_id=round_id, residual=residual,
-            week=weekly_soup(state_dir, known),
+            week=weekly_soup(state_dir, known), recheck=recheck,
             progress=_read_json(round_dir / "intake-progress.json", None),
             save=lambda progress: _write_json(round_dir / "intake-progress.json", progress),
         )  # fmt: skip

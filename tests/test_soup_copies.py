@@ -380,6 +380,40 @@ class IsCopyTest(unittest.TestCase):
             soup_copies.is_copy(np.zeros(4096), self.earlier), "no change from the base"
         )
 
+    def test_explaining_bodies_returns_only_bodies_that_explain_the_target(self):
+        house = self.earlier[2]
+        named = {"e0": self.earlier[0], "e1": self.earlier[1], "e2": self.fresh}
+        # Merge of e0 + house: only e0 explains it; unrelated e1 and e2 are left out.
+        merge = (self.earlier[0] + house) / 2
+        self.assertEqual(soup_copies.explaining_bodies(merge, named, house=[house]), ["e0"])
+        # Mix needing both e0 and e1 to clear others_max=0.3: returns both, not unrelated e2.
+        rng = np.random.default_rng(29)
+        u0, u1, u2, own = (v / np.linalg.norm(v) for v in (rng.standard_normal((4, 4096))))
+        # Gram-Schmidt so u0, u1, u2, own are strictly orthogonal unit vectors.
+        u1 = u1 - (u1 @ u0) * u0
+        u1 /= np.linalg.norm(u1)
+        u2 = u2 - (u2 @ u0) * u0 - (u2 @ u1) * u1
+        u2 /= np.linalg.norm(u2)
+        own = own - (own @ u0) * u0 - (own @ u1) * u1 - (own @ u2) * u2
+        own /= np.linalg.norm(own)
+        combo = 0.45 * u0 + 0.45 * u1 + 0.77 * own  # u0 alone: ~0.20, u0+u1: ~0.40 >= 0.3
+        self.assertEqual(
+            soup_copies.explaining_bodies(combo, {"u0": u0, "u1": u1, "u2": u2}),
+            ["u0", "u1"],
+        )
+        # Scout duplicate of a listed model: returns only the earlier scout body.
+        listed = 10 * rng.standard_normal(4096)
+        scout = listed.copy()
+        near = listed + 2 * rng.standard_normal(4096)
+        self.assertEqual(
+            soup_copies.explaining_bodies(
+                near, {"other": self.earlier[0], "scout": scout}, public=[listed]
+            ),
+            ["scout"],
+        )
+        # An unexplained body has no explainers.
+        self.assertEqual(soup_copies.explaining_bodies(self.fresh, {"e0": self.earlier[0]}), [])
+
     def test_end_to_end_on_checkpoints(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

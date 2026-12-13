@@ -1721,6 +1721,48 @@ class SoupRunTest(unittest.TestCase):
         self.assertEqual(len(r.fetched), fetched + 1)
         self.assertIn(r.sha["merge"], record["new"])
 
+    def test_pruning_an_unrelated_body_does_not_recheck_an_explained_claim(self):
+        r = self.merge_round()
+        r.run(round_id="d3-mini-2026-11-04")
+        state = json.loads((r.state / "pool.json").read_text())
+        (entry,) = state["explained"].values()
+        # Only t1 explained merge = (t1 + house) / 2; unrelated t2 and weak are not saved.
+        self.assertEqual(entry["earlier"], [r.sha["t1"]])
+        state["bodies"][r.sha["weak"]]["pruned"] = True  # unrelated body leaves
+        (r.state / "pool.json").write_text(json.dumps(state))
+        r.commits[5] = ("tuned", 200)  # committed after merge (block 150)
+        fetched = len(r.fetched)
+        record = r.run(round_id="d3-mini-2026-11-05", config=r.config(max_claims_per_round=1))
+        # merge is skipped without downloading or taking the single claim slot; tuned is admitted.
+        self.assertIn("explained by earlier", record["refused"]["6"])
+        self.assertIn(r.sha["tuned"], record["new"])
+        self.assertEqual(len(r.fetched), fetched + 1)
+
+    def test_stale_explained_recheck_uses_cached_sketch_without_taking_a_claim_slot(self):
+        r = self.merge_round()
+        r.run(round_id="d3-mini-2026-11-04")
+        state = json.loads((r.state / "pool.json").read_text())
+        (key,) = state["explained"]
+        # Simulate a pool.json written before this fix, holding the whole active pool.
+        state["explained"][key]["earlier"] = sorted([r.sha["t1"], r.sha["t2"], r.sha["weak"]])
+        state["bodies"][r.sha["weak"]]["pruned"] = True  # unrelated body leaves; t1 still explains
+        (r.state / "pool.json").write_text(json.dumps(state))
+        r.commits[5] = ("tuned", 200)  # committed after merge (block 150)
+        fetched = len(r.fetched)
+        record = r.run(round_id="d3-mini-2026-11-05", config=r.config(max_claims_per_round=1))
+        # Re-checked from the cached sketch: no download, no claim slot, earlier narrowed to [t1].
+        self.assertIn("explained by earlier", record["refused"]["6"])
+        self.assertIn(r.sha["tuned"], record["new"])
+        self.assertEqual(len(r.fetched), fetched + 1)
+        after = json.loads((r.state / "pool.json").read_text())
+        self.assertEqual(after["explained"][key]["earlier"], [r.sha["t1"]])
+        # Once t1 itself leaves, merge is no longer explained and is downloaded and admitted.
+        after["bodies"][r.sha["t1"]]["pruned"] = True
+        after["members"] = [r.sha["t2"]]
+        (r.state / "pool.json").write_text(json.dumps(after))
+        admitted = r.run(round_id="d3-mini-2026-11-06")
+        self.assertIn(r.sha["merge"], admitted["new"])
+
     def test_the_other_hotkey_share_bar_is_a_pool_setting(self):
         from zils import soup_copies
 
