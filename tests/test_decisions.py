@@ -139,6 +139,25 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(clean, request())
         self.assertIn("worldId", body)  # the caller's object is left alone
 
+    def test_choice_never_silently_loses_multiple_answers(self):
+        d = self.module()
+        body = request()
+        choice = body["questions"]["c"]
+        choice.update(multiple=False, metadata="ignored")
+        self.assertEqual(d.validate_request(body), request())
+        for flag in (True, "false", 0, 1, None, [], {}):
+            choice["multiple"] = flag
+            with self.subTest(flag=flag), self.assertRaises(d.DecisionError) as err:
+                d.validate_request(body)
+            self.assertEqual((err.exception.status, err.exception.code), (422, "invalid_request"))
+            self.assertEqual(err.exception.field, ["body", "questions", "c", "multiple"])
+        choice["type"] = "multi_choice"
+        del choice["multiple"]
+        with self.assertRaises(d.DecisionError) as err:
+            d.validate_request(body)
+        self.assertEqual(err.exception.status, 422)
+        self.assertEqual(err.exception.field, ["body", "questions", "c", "type"])
+
     def test_typesafe_image_assets_are_refused_not_ignored(self):
         d = self.module()
         body = request()

@@ -111,6 +111,13 @@ def validate_request(body):
             ):
                 raise invalid([*loc, "criteria"])
         elif kind == "choice":
+            if q.get("multiple", False) is not False:
+                raise DecisionError(
+                    422,
+                    "invalid_request",
+                    "Choice selects one option. Omit multiple or set it to false.",
+                    [*loc, "multiple"],
+                )
             if (
                 not isinstance(criteria, dict)
                 or not 1 <= len(criteria) <= 255
