@@ -429,10 +429,14 @@ bank's hash, though. On a day the bank changes, each pool body and soup is grade
 again on the earlier rounds' items, not only on the new subset. That is about
 twice the grading of a fixed bank. The deadline fallback above still bounds it.
 
-Payout: the latest round's public record pays each seated hotkey its seat
-weight and the crown its crown weight, as fractions of the pool's share. A seat
-is a fixed fifth of 80% (16%) times its rate, however many members are seated;
-empty and unpaid seats burn. The crown (20%) goes to the best non-house solo body only if its solo score beats
+Payout: before a pool has a weekly soup, the latest round's public record pays
+each seated hotkey its seat weight and the crown its crown weight, as fractions
+of the pool's share. A nightly seat is a fixed fifth of 80% (16%) times its
+rate, however many members are seated; empty and unpaid seats burn. Once a
+validator runs a weekly judge (`soup_weeks`), weekly seats (`32% → 24% → 16%`
+per qualifying member as a soup ages, capped at `80%` total) and nightly joins
+(`20%`) replace nightly seats and the crown ([mining: weekly soup](mining.md#weekly-soup)).
+The crown (20%) goes to the best non-house solo body only if its solo score beats
 every house body's solo score and the current soup's score on the same pooled
 items by at least the crown bar (1.2 points); otherwise it burns. If the current
 soup cannot be graded that round, the crown burns too. Before the first

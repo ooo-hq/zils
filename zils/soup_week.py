@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,14 +24,21 @@ from zils.soup_round import (
     HOUSE_RATE,
     MARGIN,
     MAX_MEMBERS,
+    SEAT_SHARE,
+    _check_rate,
     base_contributions,
-    seat_weights,
 )
 
 JOIN = MARGIN  # a left-out body joins if it lifts the soup by this much, as at night
 DROP = MARGIN  # a member goes if the soup is this much better without it
 TRIES = 2  # left-out bodies tried each week
 SEAT_BAR = 0.5  # minimum contribution (points) on the sealed set for a weekly seat
+# Weekly seat pay (fractions of the pool's share, before the member's rate): a fresh advancing
+# weekly soup pays up to 32% per seat, stepping down by 8 pp each week the soup carries over
+# unchanged to the 16% baseline floor. Total weekly seats never exceed SEAT_SHARE (80%), leaving
+# NIGHT_SHARE (20%) for nightly joins.
+WEEK_SEAT_SCHEDULE = (0.32, 0.24, 0.16)
+_WEEK_ID = re.compile(r"^(\d{4})-w(\d{2})$")
 CHUNK = 5000  # sealed items graded per hold of the GPU lock, so customer grading takes turns
 CAPACITY_TRIES = 120  # GPU-busy retries (one poll apart) before the judge gives up on a chunk
 JUDGE_WEEKDAY = 0  # the judge takes the nightly round whose day is a Monday
@@ -162,6 +170,45 @@ def cached_scores(cases, cache, *, scope, score):
     return evaluate
 
 
+def week_age(week_id, kept_from):
+    """Whole ISO weeks elapsed since ``kept_from`` (0 when ``kept_from`` is None or matches
+    ``week_id``). Handles year rollovers including 53-week ISO years (2026-w52 -> 2026-w53 ->
+    2027-w01). Non-ISO ids with a different ``kept_from`` fall back to the baseline floor."""
+    if not kept_from or kept_from == week_id:
+        return 0
+    m_now, m_from = _WEEK_ID.match(week_id), _WEEK_ID.match(kept_from)
+    if not m_now or not m_from:
+        return len(WEEK_SEAT_SCHEDULE) - 1
+    now_monday = datetime.date.fromisocalendar(int(m_now[1]), int(m_now[2]), 1)
+    from_monday = datetime.date.fromisocalendar(int(m_from[1]), int(m_from[2]), 1)
+    return max(0, (now_monday - from_monday).days // 7)
+
+
+def weekly_seat_weights(
+    members,
+    contributions,
+    rates,
+    *,
+    age=0,
+    share=SEAT_SHARE,
+    floor=SEAT_BAR,
+    schedule=WEEK_SEAT_SCHEDULE,
+):
+    """Weekly seat pay as fractions of the pool's share.
+
+    Each member whose contribution is at least ``floor`` holds a seat worth
+    ``min(cap, share / n_qualified)`` multiplied by its rate, where ``cap`` comes from ``schedule``
+    by ``age`` (0 when the weekly soup advanced, 1 after one carried-over week, clamping at the
+    last entry). Total weekly pay never exceeds ``share``; empty, unpaid and below-floor seats burn.
+    """
+    qualified = [m for m in members if contributions[m] >= floor - _EPS]
+    if not qualified:
+        return {}
+    cap = schedule[min(max(age, 0), len(schedule) - 1)]
+    base = min(cap, share / len(qualified))
+    return {m: base * _check_rate(rates[m]) for m in qualified}
+
+
 def decide(
     week_id, private, known, weekly, evaluate, *, bar, stock=None, floor=SEAT_BAR, **settings
 ):
@@ -171,9 +218,10 @@ def decide(
     A candidate that passes (``judge``) is the new weekly soup: each member's contribution is the
     soup's sealed score minus the score without it, or for a fine-tune (the round's
     ``fine_tunes``) minus the score with its base in its place (``soup_round.base_contributions``),
-    and a contribution of at least ``floor`` holds a seat. A fine-tune whose base the round could
-    not build is "gated" and holds none. Otherwise last week's soup and seats carry over unchanged
-    ("kept_from"); with no weekly soup yet, nobody is seated.
+    and a contribution of at least ``floor`` holds a fresh weekly seat (``weekly_seat_weights``). A
+    fine-tune whose base the round could not build is "gated" and holds none. Otherwise last week's
+    soup carries over ("kept_from") with its paid seats stepped down by ``WEEK_SEAT_SCHEDULE``;
+    with no weekly soup yet, nobody is seated.
     """
     candidate = tuple(sorted(m["body_sha256"] for m in private["members"]))
     current = tuple(m["body_sha256"] for m in weekly["members"]) if weekly else None
@@ -193,15 +241,30 @@ def decide(
     if not result["passed"]:
         if not weekly:
             return {**record, "members": []}
-        kept = {k: weekly[k] for k in ("soup_sha256", "temperature") if k in weekly}
+        kept = {k: weekly[k] for k in ("soup_sha256", "temperature", "gated") if k in weekly}
         kept["kept_from"] = weekly.get("kept_from", weekly["week_id"])
-        return {**record, "members": weekly["members"], **kept}
+        age = week_age(week_id, kept["kept_from"])
+        prev_members = weekly["members"]
+        gated = set(weekly.get("gated") or ())
+        ids = [m["body_sha256"] for m in prev_members]
+        contributions = {m["body_sha256"]: m["contribution"] for m in prev_members}
+        eff_rates = {
+            m["body_sha256"]: (
+                m["rate"]
+                if m["seat_weight"] > 0 and m["body_sha256"] not in gated
+                else HOUSE_RATE
+            )
+            for m in prev_members
+        }
+        seats = weekly_seat_weights(ids, contributions, eff_rates, age=age, floor=floor)
+        carried = [{**m, "seat_weight": seats.get(m["body_sha256"], 0.0)} for m in prev_members]
+        return {**record, "members": carried, **kept}
     members, rates = result["members"], private["rates"]
     contributions, unscored = base_contributions(
         members, evaluate, private.get("fine_tunes", {}), base_score=evaluate, baseline=stock
     )
     paid = {**{m: rates[m] for m in members}, **dict.fromkeys(unscored, HOUSE_RATE)}
-    seats = seat_weights(members, contributions, paid, floor=floor)
+    seats = weekly_seat_weights(members, contributions, paid, age=0, floor=floor)
     record["gated"] = dict.fromkeys(sorted(unscored), "its base could not be scored")
     record["members"] = [
         {
