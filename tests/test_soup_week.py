@@ -58,6 +58,64 @@ class AddLeftOutTest(unittest.TestCase):
         self.assertEqual(soup_week.JOIN, soup_round.MARGIN)
         self.assertEqual(soup_week.SEAT_BAR, 0.5)
         self.assertEqual(soup_week.TRIES, 2)
+        self.assertEqual(soup_week.WEEK_SEAT_SCHEDULE, (0.32, 0.24, 0.16))
+
+
+class WeeklySeatWeightsTest(unittest.TestCase):
+    def test_week_age_counts_iso_weeks_across_year_boundaries(self):
+        self.assertEqual(soup_week.week_age("2026-w52", None), 0)
+        self.assertEqual(soup_week.week_age("2026-w52", "2026-w52"), 0)
+        self.assertEqual(soup_week.week_age("2026-w52", "2026-w49"), 3)
+        # 2026 has 53 ISO weeks: w52 (Dec 21) -> w53 (Dec 28) -> 2027-w01 (Jan 4)
+        self.assertEqual(soup_week.week_age("2026-w53", "2026-w52"), 1)
+        self.assertEqual(soup_week.week_age("2027-w01", "2026-w52"), 2)
+        self.assertEqual(soup_week.week_age("2027-w01", "2026-w53"), 1)
+        # 2025 has 52 ISO weeks: w52 (Dec 22) -> 2026-w01 (Dec 29)
+        self.assertEqual(soup_week.week_age("2026-w01", "2025-w52"), 1)
+        # Non-ISO week id falls back to the baseline floor
+        self.assertEqual(
+            soup_week.week_age("practice-2", "practice-1"),
+            len(soup_week.WEEK_SEAT_SCHEDULE) - 1,
+        )
+
+    def test_fresh_seats_pay_32_percent_capped_at_seat_share(self):
+        for n, expected in ((1, 0.32), (2, 0.32), (3, 0.8 / 3), (4, 0.20), (5, 0.16)):
+            members = tuple(f"m{i}" for i in range(n))
+            contribs = dict.fromkeys(members, 1.0)
+            rates = dict.fromkeys(members, 1.0)
+            got = soup_week.weekly_seat_weights(members, contribs, rates, age=0)
+            self.assertEqual(set(got), set(members))
+            for weight in got.values():
+                self.assertAlmostEqual(weight, expected)
+            self.assertLessEqual(sum(got.values()), soup_round.SEAT_SHARE + 1e-9)
+
+    def test_carried_over_seats_step_down_to_16_percent_floor(self):
+        members = ("a", "b")
+        contribs = {"a": 1.0, "b": 0.5}
+        rates = {"a": 1.0, "b": 0.25}
+        for age, trainer, scout in (
+            (0, 0.32, 0.08),
+            (1, 0.24, 0.06),
+            (2, 0.16, 0.04),
+            (5, 0.16, 0.04),
+        ):
+            got = soup_week.weekly_seat_weights(members, contribs, rates, age=age)
+            self.assertAlmostEqual(got["a"], trainer)
+            self.assertAlmostEqual(got["b"], scout)
+
+    def test_house_and_below_floor_seats_do_not_overflow_to_other_members(self):
+        members = ("a", "b", "h", "low")
+        contribs = {"a": 1.0, "b": 1.0, "h": 1.0, "low": 0.4}
+        rates = {"a": 1.0, "b": 1.0, "h": 0.0, "low": 1.0}
+        got = soup_week.weekly_seat_weights(members, contribs, rates, age=0)
+        self.assertEqual(set(got), {"a", "b", "h"})
+        # Three members clear the floor so each slot is 0.8/3; h's slot burns.
+        self.assertAlmostEqual(got["a"], 0.8 / 3)
+        self.assertAlmostEqual(got["b"], 0.8 / 3)
+        self.assertEqual(got["h"], 0.0)
+        self.assertEqual(
+            soup_week.weekly_seat_weights(("low",), {"low": 0.4}, {"low": 1.0}, age=0), {}
+        )
 
 
 class DropTest(unittest.TestCase):
@@ -204,7 +262,7 @@ class DecideTest(unittest.TestCase):
         a, b = record["members"]
         self.assertEqual((a["hotkey"], a["body_sha256"], a["rate"]), ("hk-a", "a", 1.0))
         self.assertAlmostEqual(a["contribution"], 2.0)  # 41.0 - the soup without a (39.0)
-        self.assertAlmostEqual(a["seat_weight"], 0.16)
+        self.assertAlmostEqual(a["seat_weight"], 0.32)
         self.assertAlmostEqual(b["contribution"], 0.4)
         self.assertEqual(b["seat_weight"], 0.0)  # under the 0.5 bar
 
@@ -242,26 +300,100 @@ class DecideTest(unittest.TestCase):
         )  # fmt: skip
         self.assertAlmostEqual(record["members"][0]["contribution"], 10.0)
 
-    def test_when_the_candidate_fails_last_weeks_soup_and_seats_carry_over(self):
+    def test_when_the_candidate_fails_last_weeks_soup_carries_over_and_steps_down(self):
         last = {
-            "week_id": "2026-w47",
-            "members": [{"hotkey": "hk-x", "body_sha256": "x", "rate": 1.0, "contribution": 0.9,
-                         "seat_weight": 0.16}],
+            "week_id": "2026-w52",
+            "members": [
+                {"hotkey": "hk-x", "body_sha256": "x", "rate": 1.0, "contribution": 0.9,
+                 "seat_weight": 0.32},
+                {"hotkey": "hk-y", "body_sha256": "y", "rate": 0.25, "contribution": 0.6,
+                 "seat_weight": 0.08},
+            ],
             "soup_sha256": "f" * 64,
             "temperature": 1.25,
         }  # fmt: skip
-        scores = {("a", "b"): 40.2, ("a",): 40.0, ("b",): 39.0, ("x",): 40.0}
-        record = soup_week.decide(
-            "2026-w48", private(["a", "b"], {"a": 40.0, "b": 39.0}), KNOWN, last, scripted(scores),
+        scores = {
+            ("a", "b"): 40.2,
+            ("a",): 40.0,
+            ("b",): 39.0,
+            ("x", "y"): 40.0,
+            ("x",): 39.5,
+            ("y",): 39.0,
+        }
+        w53 = soup_week.decide(
+            "2026-w53", private(["a", "b"], {"a": 40.0, "b": 39.0}), KNOWN, last, scripted(scores),
             bar=0.5,
         )  # fmt: skip
-        self.assertFalse(record["passed"])
-        self.assertEqual(record["members"], last["members"])
-        self.assertEqual(record["kept_from"], "2026-w47")
-        self.assertEqual(record["candidate"], ["a", "b"])
+        self.assertFalse(w53["passed"])
+        self.assertEqual(w53["kept_from"], "2026-w52")
+        self.assertEqual(w53["candidate"], ["a", "b"])
+        self.assertAlmostEqual(w53["members"][0]["seat_weight"], 0.24)
+        self.assertAlmostEqual(w53["members"][1]["seat_weight"], 0.06)
         # the kept soup's files stay where the week that made them saved them
-        self.assertEqual((record["soup_sha256"], record["temperature"]), ("f" * 64, 1.25))
-        self.assertEqual(str(soup_week.soup_folder("/w", record)), "/w/2026-w47/soup")
+        self.assertEqual((w53["soup_sha256"], w53["temperature"]), ("f" * 64, 1.25))
+        self.assertEqual(str(soup_week.soup_folder("/w", w53)), "/w/2026-w52/soup")
+        # second carried-over week crosses into 2027-w01 and lands on the 16% baseline floor
+        w01 = soup_week.decide(
+            "2027-w01", private(["a", "b"], {"a": 40.0, "b": 39.0}), KNOWN, w53, scripted(scores),
+            bar=0.5,
+        )  # fmt: skip
+        self.assertEqual(w01["kept_from"], "2026-w52")
+        self.assertAlmostEqual(w01["members"][0]["seat_weight"], 0.16)
+        self.assertAlmostEqual(w01["members"][1]["seat_weight"], 0.04)
+        # further carried-over weeks stay at the 16% floor
+        w02 = soup_week.decide(
+            "2027-w02", private(["a", "b"], {"a": 40.0, "b": 39.0}), KNOWN, w01, scripted(scores),
+            bar=0.5,
+        )  # fmt: skip
+        self.assertAlmostEqual(w02["members"][0]["seat_weight"], 0.16)
+        self.assertAlmostEqual(w02["members"][1]["seat_weight"], 0.04)
+
+    def test_a_gated_member_stays_unpaid_when_the_weekly_soup_carries_over(self):
+        last = {
+            "week_id": "2026-w52",
+            "gated": {"y": "its base could not be scored"},
+            "members": [
+                {"hotkey": "hk-x", "body_sha256": "x", "rate": 1.0, "contribution": 1.2,
+                 "seat_weight": 0.32},
+                {"hotkey": "hk-y", "body_sha256": "y", "rate": 1.0, "contribution": 1.5,
+                 "seat_weight": 0.0},
+            ],
+            "soup_sha256": "f" * 64,
+            "temperature": 1.25,
+        }  # fmt: skip
+        scores = {("a",): 40.2, ("x", "y"): 40.0, ("x",): 39.5, ("y",): 39.0}
+        w53 = soup_week.decide(
+            "2026-w53", private(["a"], {"a": 40.0}), KNOWN, last, scripted(scores), bar=0.5
+        )
+        self.assertAlmostEqual(w53["members"][0]["seat_weight"], 0.24)
+        self.assertEqual(w53["members"][1]["seat_weight"], 0.0)
+        self.assertEqual(w53["gated"], last["gated"])
+
+    def test_fresh_weekly_seats_plus_nightly_joins_fit_within_the_pool_budget(self):
+        roster = {
+            1: {"hotkey": "hk-a"},
+            2: {"hotkey": "hk-b"},
+            3: {"hotkey": "hk-c"},
+            9: {"hotkey": "hk-j"},
+        }
+        # 3 fresh seats cap at 0.80 total so a 0.20 nightly join still sums to 1.00
+        weights = soup_week.weekly_seat_weights(
+            ("a", "b", "c"), {"a": 1.0, "b": 1.0, "c": 1.0}, {"a": 1.0, "b": 1.0, "c": 1.0}, age=0
+        )
+        decision = {
+            "members": [],
+            "week": {
+                "week_id": "2026-w53",
+                "members": [
+                    {"hotkey": f"hk-{m}", "body_sha256": m, "seat_weight": weights[m]}
+                    for m in ("a", "b", "c")
+                ],
+            },
+            "joins": [{"hotkey": "hk-j", "body_sha256": "j", "rate": 1.0, "weight": 0.2}],
+        }
+        got = soup_round.soup_weights(decision, roster)
+        self.assertAlmostEqual(sum(got.values()), 1.0)
+        self.assertAlmostEqual(got[9], 0.2)
 
     def test_no_weekly_soup_yet_and_a_failing_candidate_seats_nobody(self):
         scores = {("a", "b"): 30.2, ("a",): 30.0, ("b",): 29.0}
