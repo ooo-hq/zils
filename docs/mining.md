@@ -586,11 +586,16 @@ this way instead of the seats and crown above:
   the soup by at least **0.5** points on the sealed set), drops a member the soup
   is at least 0.5 points better without, and replaces the current weekly soup
   only if the result beats it by the validator's bar. Otherwise the current weekly
-  soup and its seats carry over.
+  soup carries over with its seats stepped down on the freshness schedule below.
 - **Weekly seats (80%):** each member of the weekly soup whose contribution on the
-  sealed set is at least **0.5** points holds one seat, 16% of the pool's share
-  times its rate, for the week. A fine-tune is credited with what it adds over its
-  base, as in a nightly round. Empty and unpaid seats burn.
+  sealed set is at least **0.5** points holds one seat, multiplied by its rate,
+  for the week. When the weekly soup advances, a fresh seat pays up to **32%** of
+  the pool's share (`32%` each for 1–2 qualifying members, capped at `80% / n`
+  for 3–5 so total weekly pay never exceeds `80%`). If the same weekly soup
+  carries over unchanged, its seat cap steps down to **24%** after one week and
+  lands on the **16%** baseline floor after two or more weeks. A fine-tune is
+  credited with what it adds over its base, as in a nightly round. Empty and
+  unpaid seats burn.
 - **Nightly joins (20%):** each night, the bodies the night's soup takes in for
   the first time and whose contribution is at least **0.5** points (the seat
   floor, measured as for a nightly seat) share the 20% equally, each part times
@@ -627,10 +632,10 @@ this way instead of the seats and crown above:
 
 **Pool shares.** The launch configuration (`zils/data/base-pools-launch.json`)
 gives each of lite, mini, flash and z3 25% of the base emission. With the base
-tier at the whole budget, a trainer's seat is 4% of all emissions and a crown 5%;
-a pool has five seats and one crown, so the four pools have 24 paid spots.
-Flash and z3 burn their shares until their opening blocks, which are in each
-validator's configuration and its published report.
+tier at the whole budget, a fresh weekly trainer seat (32% of the pool) is 8% of
+all emissions (stepping down to 6% and 4% on carried-over weeks) and a nightly
+join or crown (20%) is 5%. Flash and z3 burn their shares until their opening
+blocks, which are in each validator's configuration and its published report.
 
 ### What validators publish
 
