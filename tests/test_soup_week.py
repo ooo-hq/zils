@@ -93,7 +93,12 @@ class WeeklySeatWeightsTest(unittest.TestCase):
         members = ("a", "b")
         contribs = {"a": 1.0, "b": 0.5}
         rates = {"a": 1.0, "b": 0.25}
-        for age, trainer, scout in ((0, 0.32, 0.08), (1, 0.24, 0.06), (2, 0.16, 0.04), (5, 0.16, 0.04)):
+        for age, trainer, scout in (
+            (0, 0.32, 0.08),
+            (1, 0.24, 0.06),
+            (2, 0.16, 0.04),
+            (5, 0.16, 0.04),
+        ):
             got = soup_week.weekly_seat_weights(members, contribs, rates, age=age)
             self.assertAlmostEqual(got["a"], trainer)
             self.assertAlmostEqual(got["b"], scout)
@@ -307,7 +312,14 @@ class DecideTest(unittest.TestCase):
             "soup_sha256": "f" * 64,
             "temperature": 1.25,
         }  # fmt: skip
-        scores = {("a", "b"): 40.2, ("a",): 40.0, ("b",): 39.0, ("x", "y"): 40.0, ("x",): 39.5, ("y",): 39.0}
+        scores = {
+            ("a", "b"): 40.2,
+            ("a",): 40.0,
+            ("b",): 39.0,
+            ("x", "y"): 40.0,
+            ("x",): 39.5,
+            ("y",): 39.0,
+        }
         w53 = soup_week.decide(
             "2026-w53", private(["a", "b"], {"a": 40.0, "b": 39.0}), KNOWN, last, scripted(scores),
             bar=0.5,
@@ -358,7 +370,12 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(w53["gated"], last["gated"])
 
     def test_fresh_weekly_seats_plus_nightly_joins_fit_within_the_pool_budget(self):
-        roster = {1: {"hotkey": "hk-a"}, 2: {"hotkey": "hk-b"}, 3: {"hotkey": "hk-c"}, 9: {"hotkey": "hk-j"}}
+        roster = {
+            1: {"hotkey": "hk-a"},
+            2: {"hotkey": "hk-b"},
+            3: {"hotkey": "hk-c"},
+            9: {"hotkey": "hk-j"},
+        }
         # 3 fresh seats cap at 0.80 total so a 0.20 nightly join still sums to 1.00
         weights = soup_week.weekly_seat_weights(
             ("a", "b", "c"), {"a": 1.0, "b": 1.0, "c": 1.0}, {"a": 1.0, "b": 1.0, "c": 1.0}, age=0

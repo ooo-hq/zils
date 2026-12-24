@@ -250,9 +250,7 @@ def decide(
         contributions = {m["body_sha256"]: m["contribution"] for m in prev_members}
         eff_rates = {
             m["body_sha256"]: (
-                m["rate"]
-                if m["seat_weight"] > 0 and m["body_sha256"] not in gated
-                else HOUSE_RATE
+                m["rate"] if m["seat_weight"] > 0 and m["body_sha256"] not in gated else HOUSE_RATE
             )
             for m in prev_members
         }
