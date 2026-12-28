@@ -865,6 +865,135 @@ class TrainingRowsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "vision tower"):
                 train(self.write(Path(tmp), ["a.png"]), model_id=models.D3)
 
+    def test_option_order_shuffle_is_50_50_for_choice_and_never_reorders_score_or_noul(self):
+        import random
+
+        from zils.jevk5 import OPTION_SHUFFLE_PROBABILITY, shuffle_choice_options
+
+        self.assertEqual(OPTION_SHUFFLE_PROBABILITY, 0.5)
+        binary = {
+            "type": "choice",
+            "instructions": "Verify claim.",
+            "criteria": {"verified": "Supported", "unverified": "Unsupported"},
+        }
+        multi = {
+            "type": "choice",
+            "instructions": "Pick team.",
+            "criteria": {"a": "A", "b": "B", "c": "C", "d": "D"},
+        }
+        score_q = {"type": "score", "instructions": "Severity?", "criteria": ["low", "med", "high"]}
+        noul_q = {"type": "noul", "instructions": "Is spam?"}
+
+        rng = random.Random(42)
+        binary_reordered = 0
+        multi_reordered = 0
+        for _ in range(400):
+            out_b = shuffle_choice_options(binary, rng)
+            self.assertEqual(out_b["criteria"], binary["criteria"])
+            if list(out_b["criteria"]) != ["verified", "unverified"]:
+                self.assertEqual(list(out_b["criteria"]), ["unverified", "verified"])
+                binary_reordered += 1
+            out_m = shuffle_choice_options(multi, rng)
+            self.assertEqual(out_m["criteria"], multi["criteria"])
+            if list(out_m["criteria"]) != ["a", "b", "c", "d"]:
+                multi_reordered += 1
+            self.assertIs(shuffle_choice_options(score_q, rng), score_q)
+            self.assertIs(shuffle_choice_options(noul_q, rng), noul_q)
+
+        # Original dicts are never mutated.
+        self.assertEqual(list(binary["criteria"]), ["verified", "unverified"])
+        self.assertEqual(list(multi["criteria"]), ["a", "b", "c", "d"])
+        # True 50/50 split on both binary and multi-option choice.
+        self.assertTrue(160 <= binary_reordered <= 240, binary_reordered)
+        self.assertTrue(160 <= multi_reordered <= 240, multi_reordered)
+
+        # Deterministic under identical RNG seed.
+        seq1 = [list(shuffle_choice_options(multi, random.Random(7))["criteria"]) for _ in range(5)]
+        seq2 = [list(shuffle_choice_options(multi, random.Random(7))["criteria"]) for _ in range(5)]
+        self.assertEqual(seq1, seq2)
+
+    def test_train_aligns_hard_and_soft_targets_with_shuffled_choice_options(self):
+        from zils.jevk5 import train
+
+        seen_orders = []
+        seen_targets = []
+        model, _ = self.model("lora_A")
+
+        def encode(state, q):
+            keys = (
+                list(q["criteria"])
+                if q["type"] == "choice"
+                else [str(i) for i in range(len(q["criteria"]))]
+            )
+            seen_orders.append((q["type"], keys))
+            return [1, 2, 3], keys
+
+        def logits(inputs, count):
+            return next(model.peft.parameters()).expand(count)
+
+        def loss(preds, target):
+            seen_targets.append((preds.shape[-1], target.tolist()))
+            if len(seen_targets) == 12:
+                raise Stop
+            return preds.sum()
+
+        model.encode = encode
+        model.logits = logits
+        choice_q = {
+            "type": "choice",
+            "instructions": "Pick.",
+            "criteria": {"verified": "Yes", "unverified": "No"},
+            "label": "verified",
+        }
+        score_q = {
+            "type": "score",
+            "instructions": "Rate.",
+            "criteria": ["low", "high"],
+            "label": "1",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("zils.d3.DecisionModel", return_value=model),
+            patch("torch.nn.functional.cross_entropy", loss),
+            patch("torch.cpu.synchronize", create=True),
+        ):
+            data = Path(tmp) / "train.jsonl"
+            lines = []
+            for i in range(10):
+                row = {"state": {"i": i}, "questions": {"decision": choice_q}}
+                if i % 2 == 1:
+                    row["target_probabilities"] = {"verified": 0.75, "unverified": 0.25}
+                lines.append(json.dumps(row))
+            for i in range(2):
+                lines.append(json.dumps({"state": {"s": i}, "questions": {"decision": score_q}}))
+            data.write_text("\n".join(lines) + "\n")
+            args = SimpleNamespace(
+                data=str(data), reference="ref", device="cpu", seed=123, out=str(Path(tmp) / "o")
+            )
+            with self.assertRaises(Stop):
+                train(args, model_id=models.D3)
+
+        choice_orders = [keys for kind, keys in seen_orders if kind == "choice"]
+        score_orders = [keys for kind, keys in seen_orders if kind == "score"]
+        self.assertIn(["verified", "unverified"], choice_orders)
+        self.assertIn(["unverified", "verified"], choice_orders)
+        self.assertEqual(score_orders, [["0", "1"], ["0", "1"]])
+
+        # Every hard label index and soft target vector matches its encoded key order.
+        order = list(range(12))
+        import random
+
+        random.Random(123).shuffle(order)
+        for (_, target), orig_idx in zip(seen_targets, order, strict=True):
+            kind, keys = seen_orders[orig_idx]
+            if kind == "score":
+                self.assertEqual(target, [1])
+            elif orig_idx % 2 == 0:
+                self.assertEqual(target, [keys.index("verified")])
+            else:
+                expected = [0.75 if k == "verified" else 0.25 for k in keys]
+                self.assertEqual(target, [expected])
+
 
 if __name__ == "__main__":
     unittest.main()
