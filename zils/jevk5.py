@@ -11,6 +11,33 @@ from pathlib import Path
 
 from . import models
 
+OPTION_SHUFFLE_PROBABILITY = 0.5
+
+
+def shuffle_choice_options(question, rng, probability=OPTION_SHUFFLE_PROBABILITY):
+    """Return `question` with `choice` criteria randomly permuted `probability` of the time.
+
+    Applies only to unordered `choice` questions with at least two options. Ordinal `score`
+    levels and `noul` questions are never reordered. When the shuffle branch fires, the
+    returned order is guaranteed to differ from the original order so 50/50 gives a true
+    50% kept / 50% reordered split even on binary choice tasks.
+    """
+    if question.get("type") != "choice":
+        return question
+    criteria = question.get("criteria")
+    if not isinstance(criteria, dict) or len(criteria) < 2:
+        return question
+    if rng.random() >= probability:
+        return question
+    keys = list(criteria)
+    shuffled = list(keys)
+    if len(shuffled) == 2:
+        shuffled.reverse()
+    else:
+        while shuffled == keys:
+            rng.shuffle(shuffled)
+    return {**question, "criteria": {key: criteria[key] for key in shuffled}}
+
 
 def asset_bytes(root, name):
     """Bytes of a file named relative to `root` that resolves inside it (no absolute paths or `..`)."""
@@ -84,11 +111,17 @@ def train(args, *, model_id):
     if not examples:
         raise ValueError("training export is empty")
     model = engine.DecisionModel(args.reference, args.device, train=True)
+    option_rng = random.Random(f"option-order:{args.seed}")
     rows = []
+    option_shuffled = 0
     for row, images in examples:
         question = dict(row["questions"]["decision"])
         label = question.pop("label")
         label = str(label).lower() if type(label) is bool else str(label)
+        shuffled = shuffle_choice_options(question, option_rng)
+        if shuffled is not question:
+            option_shuffled += 1
+        question = shuffled
         # Image rows keep the processor batch (pixels and expanded ids); text rows keep token ids.
         inputs, keys = (
             model.encoder.inputs(row["state"], question, images=images)
@@ -170,6 +203,8 @@ def train(args, *, model_id):
                 "model": models.spec(model_id),
                 "examples": len(rows),
                 "soft_target_examples": sum(isinstance(row[1], list) for row in rows),
+                "option_shuffle_probability": OPTION_SHUFFLE_PROBABILITY,
+                "option_shuffled_examples": option_shuffled,
                 "optimizer_steps": math.ceil(len(rows) / 4),
                 "epochs": 1,
                 "learning_rate": 2e-5,
